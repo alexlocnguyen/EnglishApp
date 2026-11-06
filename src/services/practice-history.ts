@@ -1,8 +1,13 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { requestLearningApi } from './bff-auth';
+import { getCurrentAuthUserId, requestLearningApi } from './bff-auth';
 
 const SESSIONS_KEY = 'elevate.practice.sessions.v1';
 const REVIEWED_KEY = 'elevate.practice.reviewed.v1';
+
+async function scopedKey(base: string, userId?: string | null): Promise<string> {
+  const owner = userId === undefined ? await getCurrentAuthUserId() : userId;
+  return `${base}.${owner ? encodeURIComponent(owner) : 'guest'}`;
+}
 
 export type PracticeTurn = {
   transcript: string;
@@ -44,8 +49,9 @@ export type ReviewCard = {
   reviewed: boolean;
 };
 
-async function readSessions(): Promise<PracticeSession[]> {
-  const raw = await AsyncStorage.getItem(SESSIONS_KEY);
+async function readSessions(key?: string): Promise<PracticeSession[]> {
+  const storageKey = key ?? await scopedKey(SESSIONS_KEY);
+  const raw = await AsyncStorage.getItem(storageKey);
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -56,13 +62,18 @@ async function readSessions(): Promise<PracticeSession[]> {
 }
 
 export async function getPracticeSessions(): Promise<PracticeSession[]> {
-  const local = await readSessions();
+  const userId = await getCurrentAuthUserId();
+  const key = await scopedKey(SESSIONS_KEY, userId);
+  const local = await readSessions(key);
+  if (!userId) return local.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  if (await getCurrentAuthUserId() !== userId) return [];
   try {
     const remote = await requestLearningApi<PracticeSession[]>('/sessions');
+    if (await getCurrentAuthUserId() !== userId) return [];
     const merged = new Map(local.map((session) => [session.id, session]));
     for (const session of remote) merged.set(session.id, session);
     const sessions = [...merged.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
-    await AsyncStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions.slice(0, 50)));
+    await AsyncStorage.setItem(key, JSON.stringify(sessions.slice(0, 50)));
     return sessions;
   } catch {
     return local.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -70,18 +81,21 @@ export async function getPracticeSessions(): Promise<PracticeSession[]> {
 }
 
 export async function savePracticeSession(session: PracticeSession): Promise<void> {
-  const sessions = await readSessions();
+  const userId = await getCurrentAuthUserId();
+  const key = await scopedKey(SESSIONS_KEY, userId);
+  const sessions = await readSessions(key);
   const localSession: PracticeSession = { ...session, turns: session.turns.map((turn) => {
     const safeTurn = { ...turn };
     delete safeTurn.audioBase64;
     return safeTurn;
   }) };
   const next = [localSession, ...sessions.filter((item) => item.id !== session.id)].slice(0, 50);
-  await AsyncStorage.setItem(SESSIONS_KEY, JSON.stringify(next));
-  await syncPracticeSession(session).catch(() => undefined);
+  await AsyncStorage.setItem(key, JSON.stringify(next));
+  if (userId) await syncPracticeSession(session, userId).catch(() => undefined);
 }
 
-async function syncPracticeSession(session: PracticeSession): Promise<void> {
+async function syncPracticeSession(session: PracticeSession, ownerId: string): Promise<void> {
+  if (await getCurrentAuthUserId() !== ownerId) return;
   await requestLearningApi('/sessions', {
     method: 'POST',
     body: JSON.stringify({
@@ -102,17 +116,22 @@ export async function updatePracticeSession(
   id: string,
   update: Partial<Pick<PracticeSession, 'transcript' | 'summary' | 'feedback'>>,
 ): Promise<void> {
-  const sessions = await readSessions();
+  const userId = await getCurrentAuthUserId();
+  const key = await scopedKey(SESSIONS_KEY, userId);
+  const sessions = await readSessions(key);
   const next = sessions.map((session) => session.id === id ? { ...session, ...update } : session);
-  await AsyncStorage.setItem(SESSIONS_KEY, JSON.stringify(next));
+  await AsyncStorage.setItem(key, JSON.stringify(next));
   const updated = next.find((session) => session.id === id);
-  if (updated) await syncPracticeSession(updated).catch(() => undefined);
+  if (updated && userId) await syncPracticeSession(updated, userId).catch(() => undefined);
 }
 
 export async function getReviewCards(): Promise<ReviewCard[]> {
+  const userId = await getCurrentAuthUserId();
+  const sessionsKey = await scopedKey(SESSIONS_KEY, userId);
+  const reviewedKey = await scopedKey(REVIEWED_KEY, userId);
   const [sessions, rawReviewed] = await Promise.all([
-    readSessions(),
-    AsyncStorage.getItem(REVIEWED_KEY),
+    readSessions(sessionsKey),
+    AsyncStorage.getItem(reviewedKey),
   ]);
   let reviewedIds: string[] = [];
   try {
@@ -162,8 +181,11 @@ export async function getReviewCards(): Promise<ReviewCard[]> {
       }
     }
   }
+  if (!userId) return cards;
+  if (await getCurrentAuthUserId() !== userId) return [];
   try {
     const remote = await requestLearningApi<ReviewCard[]>('/review-cards');
+    if (await getCurrentAuthUserId() !== userId) return [];
     const merged = new Map(cards.map((card) => [card.id, card]));
     for (const card of remote) merged.set(card.id, card);
     return [...merged.values()];
@@ -173,7 +195,9 @@ export async function getReviewCards(): Promise<ReviewCard[]> {
 }
 
 export async function markReviewCardDone(id: string): Promise<void> {
-  const raw = await AsyncStorage.getItem(REVIEWED_KEY);
+  const userId = await getCurrentAuthUserId();
+  const key = await scopedKey(REVIEWED_KEY, userId);
+  const raw = await AsyncStorage.getItem(key);
   let ids: string[] = [];
   try {
     const parsed: unknown = raw ? JSON.parse(raw) : [];
@@ -182,6 +206,8 @@ export async function markReviewCardDone(id: string): Promise<void> {
     ids = [];
   }
   if (!ids.includes(id)) ids.push(id);
-  await AsyncStorage.setItem(REVIEWED_KEY, JSON.stringify(ids));
-  if (/^\d+$/.test(id)) await requestLearningApi(`/review-cards/${id}/reviewed`, { method: 'POST' }).catch(() => undefined);
+  await AsyncStorage.setItem(key, JSON.stringify(ids));
+  if (userId && /^\d+$/.test(id) && await getCurrentAuthUserId() === userId) {
+    await requestLearningApi(`/review-cards/${id}/reviewed`, { method: 'POST' }).catch(() => undefined);
+  }
 }

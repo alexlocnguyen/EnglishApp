@@ -202,7 +202,7 @@ export default function SpeakingScreen() {
         : name === 'NotFoundError'
           ? 'Không tìm thấy microphone trên máy tính.'
           : name === 'NotReadableError'
-            ? 'Microphone đang được ứng dụng khác sử dụng. Hãy đóng ứng dụng đó rồi thử lại.'
+            ? 'Không mở được microphone. Hãy cho phép quyền micro cho trang này và trong Windows. Bạn có thể giữ Google Meet mở; nếu thiết bị đang bị khóa độc quyền, hãy tắt “Allow applications to take exclusive control” trong thuộc tính microphone của Windows hoặc chọn micro khác.'
             : error instanceof Error ? error.message : 'Không thể mở microphone trên trình duyệt.');
     }
   }, []);

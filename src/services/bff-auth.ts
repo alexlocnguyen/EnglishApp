@@ -148,6 +148,12 @@ function observeUser(onChange: (user: AuthUser | null) => void) {
   return () => listeners.delete(onChange);
 }
 
+export async function getCurrentAuthUserId(): Promise<string | null> {
+  restorePromise ??= restoreSession();
+  await restorePromise;
+  return currentUser?.uid ?? null;
+}
+
 async function register(email: string, password: string, displayName: string) {
   return acceptSession(await request('/register', { email: email.trim(), password, display_name: displayName.trim() }));
 }

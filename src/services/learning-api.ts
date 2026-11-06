@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import { ApiServiceError } from './api-errors';
-import { requestLearningApi } from './bff-auth';
+import { getCurrentAuthUserId, requestLearningApi } from './bff-auth';
 
 const REMINDER_KEY = 'elevate.reminder.settings.v1';
 const REMINDER_TAG = 'elevate-daily-practice';
@@ -67,22 +67,32 @@ export async function createCatalogVocabulary(input: { lesson_id: number; word: 
 }
 
 export type SavedVocabulary = { user_vocabulary_id: number; vocabulary_id: number; word: string; definition: string; example: string; status: 'learning' | 'known' };
-export async function getSavedVocabulary(): Promise<SavedVocabulary[]> {
-  const raw = await AsyncStorage.getItem('elevate.saved-vocabulary.v1');
+async function readSavedVocabulary(userId: string | null): Promise<SavedVocabulary[]> {
+  const key = `elevate.saved-vocabulary.v1.${userId ? encodeURIComponent(userId) : 'guest'}`;
+  const raw = await AsyncStorage.getItem(key);
   let local: SavedVocabulary[] = [];
   try { local = raw ? JSON.parse(raw) as SavedVocabulary[] : []; } catch { local = []; }
+  if (!userId) return local;
+  if (await getCurrentAuthUserId() !== userId) return [];
   try {
     const remote = await requestLearningApi<SavedVocabulary[]>('/vocabulary');
+    if (await getCurrentAuthUserId() !== userId) return [];
     const merged = new Map(local.map((item) => [item.word.toLocaleLowerCase(), item]));
     for (const item of remote) merged.set(item.word.toLocaleLowerCase(), item);
     local = [...merged.values()];
-    await AsyncStorage.setItem('elevate.saved-vocabulary.v1', JSON.stringify(local));
+    await AsyncStorage.setItem(key, JSON.stringify(local));
   } catch { /* keep the on-device collection available offline */ }
   return local;
 }
 
+export async function getSavedVocabulary(): Promise<SavedVocabulary[]> {
+  return readSavedVocabulary(await getCurrentAuthUserId());
+}
+
 export async function saveVocabulary(item: { word: string; definition?: string; example?: string; lesson_id?: number | null }): Promise<void> {
-  const current = await getSavedVocabulary();
+  const userId = await getCurrentAuthUserId();
+  const key = `elevate.saved-vocabulary.v1.${userId ? encodeURIComponent(userId) : 'guest'}`;
+  const current = await readSavedVocabulary(userId);
   const existing = current.find((saved) => saved.word.toLocaleLowerCase() === item.word.toLocaleLowerCase());
   const localItem: SavedVocabulary = {
     user_vocabulary_id: existing?.user_vocabulary_id ?? -Date.now(),
@@ -92,19 +102,24 @@ export async function saveVocabulary(item: { word: string; definition?: string; 
     example: item.example ?? '',
     status: 'learning',
   };
-  await AsyncStorage.setItem('elevate.saved-vocabulary.v1', JSON.stringify([localItem, ...current.filter((saved) => saved.word.toLocaleLowerCase() !== item.word.toLocaleLowerCase())]));
+  await AsyncStorage.setItem(key, JSON.stringify([localItem, ...current.filter((saved) => saved.word.toLocaleLowerCase() !== item.word.toLocaleLowerCase())]));
+  if (!userId || await getCurrentAuthUserId() !== userId) return;
   try {
     await requestLearningApi('/vocabulary', { method: 'POST', body: JSON.stringify(item) });
     const synced = await requestLearningApi<SavedVocabulary[]>('/vocabulary');
-    await AsyncStorage.setItem('elevate.saved-vocabulary.v1', JSON.stringify(synced));
+    await AsyncStorage.setItem(key, JSON.stringify(synced));
   } catch { /* locally saved and retried when the list is loaded online */ }
 }
 
 export async function markVocabularyKnown(id: number): Promise<void> {
-  const current = await getSavedVocabulary();
+  const userId = await getCurrentAuthUserId();
+  const key = `elevate.saved-vocabulary.v1.${userId ? encodeURIComponent(userId) : 'guest'}`;
+  const current = await readSavedVocabulary(userId);
   const next = current.map((item) => item.user_vocabulary_id === id ? { ...item, status: 'known' as const } : item);
-  await AsyncStorage.setItem('elevate.saved-vocabulary.v1', JSON.stringify(next));
-  if (id > 0) await requestLearningApi(`/vocabulary/${id}/reviewed`, { method: 'POST' }).catch(() => undefined);
+  await AsyncStorage.setItem(key, JSON.stringify(next));
+  if (userId && id > 0 && await getCurrentAuthUserId() === userId) {
+    await requestLearningApi(`/vocabulary/${id}/reviewed`, { method: 'POST' }).catch(() => undefined);
+  }
 }
 
 export async function uploadPracticeRecording(sessionId: string, uri: string): Promise<void> {

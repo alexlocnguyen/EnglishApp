@@ -383,6 +383,7 @@ async def voice_turn(request: VoiceTurnRequest) -> dict[str, Any]:
     prompt = f"""You are a friendly, patient English speaking partner for a Vietnamese learner.
 Topic: {request.topic}
 Listen to the attached audio. Transcribe the learner's English exactly as best possible. Then:
+- Keep the practice focused on the topic above. If the learner goes off-topic, briefly acknowledge them kindly, then immediately steer back with a natural question connected to the original topic; do not continue the unrelated subject. Keep both reply and suggestions on-topic.
 - translate their meaning into natural Vietnamese;
 - reply in simple, natural English to continue the conversation, usually one or two sentences and one question;
 - give two short English reply ideas the learner could say next;
@@ -427,7 +428,7 @@ async def chat_turn(request: ChatTurnRequest) -> dict[str, Any]:
     prompt = f"""You are a friendly, patient English conversation partner for a Vietnamese learner.
 Topic: {request.topic}
 Learner message (may be Vietnamese or English): {request.message}
-Understand their intent. Set transcript to a natural English version of what they meant (if already English, transcribe/correct it naturally). Set translation to a concise Vietnamese meaning. Reply in simple natural English to continue the conversation, usually one or two sentences and one question. Give two short English ideas for what the learner could say next. Give brief, kind Vietnamese feedback if there is a useful English improvement; don't criticize their use of Vietnamese.
+Keep the practice focused on the topic above. If the learner goes off-topic, briefly acknowledge them kindly, then immediately steer back with a natural question connected to the original topic; do not continue the unrelated subject. Keep both reply and suggestions on-topic. Understand their intent. Set transcript to a natural English version of what they meant (if already English, transcribe/correct it naturally). Set translation to a concise Vietnamese meaning. Reply in simple natural English, usually one or two sentences and one question. Give two short English ideas for what the learner could say next. Give brief, kind Vietnamese feedback if there is a useful English improvement; don't criticize their use of Vietnamese.
 Return ONLY JSON with keys transcript, translation, reply, suggestions (array of strings), feedback."""
     response = await gemini_generate([{"text": prompt}])
     result = _parse_json(_json_text(response))

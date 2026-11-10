@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useState } from 'react';
 import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
 
 type Props = {
@@ -10,7 +10,7 @@ type Props = {
 const COLORS = { robotFace: '#252B43', cyan: '#31E6ED', muted: '#CFD6E8' };
 
 export function AnimatedTutor({ speaking, statusText, compact = false }: Props) {
-  const pulse = useRef(new Animated.Value(0)).current;
+  const [pulse] = useState(() => new Animated.Value(0));
 
   useEffect(() => {
     const animation = Animated.loop(Animated.sequence([

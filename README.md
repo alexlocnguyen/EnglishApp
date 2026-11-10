@@ -108,6 +108,7 @@ py -3.12 -m venv .venv-kokoro
 .\.venv-kokoro\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+.\.venv-kokoro\Scripts\Activate.ps1
 Copy-Item .env.example .env
 # Mở backend\.env và điền GEMINI_API_KEY
 uvicorn main:app --reload --host 0.0.0.0 --port 8000

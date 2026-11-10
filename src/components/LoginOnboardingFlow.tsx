@@ -53,8 +53,9 @@ type Props = {
 };
 
 const TOTAL_STEPS = TOTAL_SURVEY_STEPS;
+const EMPTY_ANSWERS: SurveyAnswers = {};
 
-export function LoginOnboardingFlow({ visible, onClose, onFinish, onAuthenticated, onStartLesson, initialProvider = null, initialAnswers = {} }: Props) {
+export function LoginOnboardingFlow({ visible, onClose, onFinish, onAuthenticated, onStartLesson, initialProvider = null, initialAnswers = EMPTY_ANSWERS }: Props) {
   const [screen, setScreen] = useState<'providers' | 'survey' | 'loading' | 'result'>('providers');
   const [provider, setProvider] = useState<LoginProvider | null>(null);
   const [step, setStep] = useState(0);
@@ -71,8 +72,8 @@ export function LoginOnboardingFlow({ visible, onClose, onFinish, onAuthenticate
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
-  const translateX = useRef(new Animated.Value(0)).current;
-  const spinnerRotation = useRef(new Animated.Value(0)).current;
+  const [translateX] = useState(() => new Animated.Value(0));
+  const [spinnerRotation] = useState(() => new Animated.Value(0));
   const choiceTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initializedForVisibility = useRef(false);
 
@@ -94,11 +95,10 @@ export function LoginOnboardingFlow({ visible, onClose, onFinish, onAuthenticate
     setAuthError('');
     setAuthNotice('');
     translateX.setValue(0);
-  }, [visible, translateX]);
+  }, [visible, initialAnswers, initialProvider, translateX]);
 
   useEffect(() => {
     if (screen !== 'loading') return;
-    setLoadingMessageIndex(0);
     const firstMessage = setTimeout(() => setLoadingMessageIndex(1), 750);
     const secondMessage = setTimeout(() => setLoadingMessageIndex(2), 1550);
     const showResult = setTimeout(() => {
@@ -122,7 +122,7 @@ export function LoginOnboardingFlow({ visible, onClose, onFinish, onAuthenticate
       spinner.stop();
       spinnerRotation.setValue(0);
     };
-  }, [screen, spinnerRotation]);
+  }, [screen, spinnerRotation, provider, answers, onAuthenticated]);
 
   useEffect(() => () => {
     if (choiceTimeout.current) clearTimeout(choiceTimeout.current);
@@ -193,6 +193,7 @@ export function LoginOnboardingFlow({ visible, onClose, onFinish, onAuthenticate
 
   function completeSurvey(nextAnswers: SurveyAnswers) {
     setAnswers(nextAnswers);
+    setLoadingMessageIndex(0);
     setScreen('loading');
   }
 

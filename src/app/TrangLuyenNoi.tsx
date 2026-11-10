@@ -24,6 +24,7 @@ import { getAiSpeechPath, getAiSpeechUrl, processLiveVoiceTurn, processTextVoice
 import { getApiAuthHeaders, requestApiResponse } from '../services/bff-auth';
 import { pcmChunksToWavBase64 } from '../services/live-audio';
 import { savePracticeSession } from '../services/practice-history';
+import { loadSpeechVoicePreference, type SpeechVoicePreference } from '../services/speech-voice-preference';
 
 const COLORS = {
   background: '#142052',
@@ -72,6 +73,7 @@ export default function SpeakingScreen() {
   const [micPermissionDenied, setMicPermissionDenied] = useState(false);
   const [liveTurns, setLiveTurns] = useState<LiveTurnItem[]>([]);
   const [speechError, setSpeechError] = useState('');
+  const [speechVoice, setSpeechVoice] = useState<SpeechVoicePreference>('kokoro');
   const [speechAudioUri, setSpeechAudioUri] = useState<string | null>(null);
   const [systemSpeaking, setSystemSpeaking] = useState(false);
   const pendingSpeechFallback = useRef<string | null>(null);
@@ -82,9 +84,7 @@ export default function SpeakingScreen() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [translationOn, setTranslationOn] = useState(true);
   const [tipsVisible, setTipsVisible] = useState(true);
-  const [translation, setTranslation] = useState('');
-  const [translationLoading, setTranslationLoading] = useState(false);
-  const [translationError, setTranslationError] = useState('');
+  const [translationResult, setTranslationResult] = useState<{ phrase: string; text: string; error: string }>({ phrase: '', text: '', error: '' });
   const [endConfirmationVisible, setEndConfirmationVisible] = useState(false);
   const [messageDraft, setMessageDraft] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
@@ -152,6 +152,16 @@ export default function SpeakingScreen() {
     return () => clearInterval(timer);
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    void loadSpeechVoicePreference().then((preference) => {
+      if (active) setSpeechVoice(preference);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const startWebRecording = useCallback(async () => {
     if (typeof window === 'undefined' || !window.isSecureContext) {
       throw new Error('Trình duyệt chỉ cho phép ghi âm trên HTTPS hoặc localhost.');
@@ -168,7 +178,41 @@ export default function SpeakingScreen() {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      const audio = { echoCancellation: true, noiseSuppression: true };
+      let stream: MediaStream | null = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio });
+      } catch (firstError: unknown) {
+        const errorName = typeof firstError === 'object' && firstError !== null && 'name' in firstError
+          ? String(firstError.name)
+          : '';
+        const errorMessage = firstError instanceof Error ? firstError.message : String(firstError);
+        if (errorName !== 'NotReadableError' || !/device was removed/i.test(errorMessage)) throw firstError;
+
+        // Windows can remove/recreate an audio endpoint while the browser is opening it.
+        // Refresh the device list, then retry the system default before trying active inputs.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        if (!mounted.current) throw firstError;
+        const inputs = (await navigator.mediaDevices.enumerateDevices())
+          .filter((device) => device.kind === 'audioinput' && device.deviceId);
+        const deviceIds = [...new Set(inputs.map((device) => device.deviceId))];
+        let lastError: unknown = firstError;
+        const attempts: MediaStreamConstraints['audio'][] = [audio, ...deviceIds.map((deviceId) => ({
+          ...audio,
+          deviceId: { exact: deviceId },
+        }))];
+
+        for (const audioConstraints of attempts) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+            break;
+          } catch (retryError: unknown) {
+            lastError = retryError;
+          }
+        }
+        if (!stream) throw lastError;
+      }
+      if (!stream) throw new Error('Không thể mở luồng microphone.');
       if (!mounted.current) {
         stream.getTracks().forEach((track) => track.stop());
         return;
@@ -196,14 +240,16 @@ export default function SpeakingScreen() {
     } catch (error: unknown) {
       if (!mounted.current) return;
       const name = typeof error === 'object' && error !== null && 'name' in error ? String(error.name) : '';
+      const detail = error instanceof Error ? error.message : String(error);
       setListening(false);
-      setSpeechError(name === 'NotAllowedError' || name === 'SecurityError'
+      const message = name === 'NotAllowedError' || name === 'SecurityError'
         ? 'Trình duyệt chưa cấp quyền Microphone. Hãy cấp quyền cho trang rồi nhấn Mic để thử lại.'
         : name === 'NotFoundError'
           ? 'Không tìm thấy microphone trên máy tính.'
           : name === 'NotReadableError'
-            ? 'Không mở được microphone. Hãy cho phép quyền micro cho trang này và trong Windows. Bạn có thể giữ Google Meet mở; nếu thiết bị đang bị khóa độc quyền, hãy tắt “Allow applications to take exclusive control” trong thuộc tính microphone của Windows hoặc chọn micro khác.'
-            : error instanceof Error ? error.message : 'Không thể mở microphone trên trình duyệt.');
+            ? 'Brave không mở được thiết bị microphone.'
+            : detail || 'Không thể mở microphone trên trình duyệt.';
+      setSpeechError(name ? `${message} (${name}${detail ? `: ${detail}` : ''})` : message);
     }
   }, []);
 
@@ -330,21 +376,20 @@ export default function SpeakingScreen() {
                     ? 'How has work been going? What are you working on this week?'
                     : 'Hello! What would you like to talk about today?';
 
+  const hasCurrentTranslation = translationResult.phrase === phrase;
+  const translation = hasCurrentTranslation ? translationResult.text : '';
+  const translationError = hasCurrentTranslation ? translationResult.error : '';
+  const translationLoading = translationOn && !hasCurrentTranslation;
+
   useEffect(() => {
     if (!translationOn) return;
     const controller = new AbortController();
-    setTranslation('');
-    setTranslationError('');
-    setTranslationLoading(true);
     void translateAiSpeech(phrase, controller.signal)
-      .then((translated) => setTranslation(translated))
+      .then((translated) => setTranslationResult({ phrase, text: translated, error: '' }))
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
-          setTranslationError(error instanceof Error ? error.message : 'Chưa dịch được câu AI.');
+          setTranslationResult({ phrase, text: '', error: error instanceof Error ? error.message : 'Chưa dịch được câu AI.' });
         }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setTranslationLoading(false);
       });
     return () => controller.abort();
   }, [phrase, translationOn]);
@@ -412,8 +457,9 @@ export default function SpeakingScreen() {
 
   useEffect(() => {
     mounted.current = true;
-    void startListening();
+    const startup = setTimeout(() => { void startListening(); }, 0);
     return () => {
+      clearTimeout(startup);
       mounted.current = false;
       const activeRecorder = webRecorder.current;
       if (activeRecorder && activeRecorder.state !== 'inactive') activeRecorder.stop();
@@ -537,10 +583,18 @@ export default function SpeakingScreen() {
       setSystemSpeaking(false);
       return;
     }
+    if (speechVoice === 'device') {
+      speakWithDeviceVoice(phrase, 'Đang sử dụng giọng đọc hệ thống.');
+      return;
+    }
     await playAiSpeech(phrase);
   }
 
   async function playSuggestedSentence(text: string) {
+    if (speechVoice === 'device') {
+      speakWithDeviceVoice(text, 'Đang sử dụng giọng đọc hệ thống.');
+      return;
+    }
     await playAiSpeech(text);
   }
   useEffect(() => {

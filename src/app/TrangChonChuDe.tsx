@@ -1,22 +1,23 @@
 import { StatusBar } from 'expo-status-bar';
-import { Link, router, useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useState } from 'react';
 import {
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { PressableScale } from '@/components/PressableScale';
 
 const COLORS = {
-  background: '#142052',
-  card: '#A8D65A',
-  cardSelected: '#8ABF26',
-  white: '#FFFFFF',
-  mutedWhite: '#D9DEEC',
+  background: '#111A3E',
+  card: '#1A2753',
+  cardSelected: '#B4E66B',
+  white: '#F8FAFF',
+  mutedWhite: '#B8C2DF',
   navyText: '#17234E',
+  secondary: '#B4E66B',
 };
 
 const TOPICS = [
@@ -53,11 +54,9 @@ export default function TopicSelectionScreen() {
 
       <View style={styles.page}>
         <View style={styles.header}>
-          <Link href="/" asChild>
-            <Pressable accessibilityRole="button" accessibilityLabel="Quay lại" style={styles.backButton}>
-              <Text style={styles.backArrow}>‹</Text>
-            </Pressable>
-          </Link>
+          <PressableScale accessibilityRole="button" accessibilityLabel="Quay lại" onPress={() => router.back()} style={styles.backButton}>
+            <Text style={styles.backArrow}>‹</Text>
+          </PressableScale>
 
           <View style={styles.headerTitles}>
             <Text style={styles.brand}>Elevate</Text>
@@ -80,24 +79,19 @@ export default function TopicSelectionScreen() {
             const isSelected = topic.id === selectedTopicId;
 
             return (
-              <Pressable
+              <PressableScale
                 key={topic.id}
                 accessibilityRole="button"
                 accessibilityState={{ selected: isSelected }}
                 onPress={() => setSelectedTopicId(topic.id)}
-                style={({ pressed }) => [
-                  styles.topicCard,
-                  { backgroundColor: isSelected ? COLORS.cardSelected : COLORS.card },
-                  isSelected && styles.topicCardSelected,
-                  pressed && styles.topicCardPressed,
-                ]}>
-                <Text style={styles.topicNumber}>{String(index + 1).padStart(2, '0')}</Text>
+                style={[styles.topicCard, isSelected && styles.topicCardSelected]}>
+                <Text style={[styles.topicNumber, isSelected && styles.selectedTopicText]}>{String(index + 1).padStart(2, '0')}</Text>
                 <View style={styles.topicCopy}>
-                  <Text style={styles.topicVietnamese}>{topic.vi}</Text>
-                  <Text style={styles.topicEnglish}>{topic.en}</Text>
+                  <Text style={[styles.topicVietnamese, isSelected && styles.selectedTopicText]}>{topic.vi}</Text>
+                  <Text style={[styles.topicEnglish, isSelected && styles.selectedTopicText]}>{topic.en}</Text>
                 </View>
-                <Text style={styles.topicChevron}>›</Text>
-              </Pressable>
+                <Text style={[styles.topicChevron, isSelected && styles.selectedTopicText]}>{isSelected ? '✓' : '›'}</Text>
+              </PressableScale>
             );
           })}
         </ScrollView>
@@ -106,18 +100,14 @@ export default function TopicSelectionScreen() {
           <Text style={styles.selectionHint}>
             {selectedTopic ? `Đã chọn: ${selectedTopic.vi}` : 'Chọn một chủ đề để tiếp tục'}
           </Text>
-          <Pressable
+          <PressableScale
             accessibilityRole="button"
             disabled={!selectedTopic}
             onPress={handleContinue}
-            style={({ pressed }) => [
-              styles.continueButton,
-              !selectedTopic && styles.continueButtonDisabled,
-              pressed && selectedTopic && styles.continueButtonPressed,
-            ]}>
-            <Text style={styles.continueButtonText}>Bắt đầu luyện nói</Text>
-            <Text style={styles.continueArrow}>→</Text>
-          </Pressable>
+            style={[styles.continueButton, !selectedTopic && styles.continueButtonDisabled]}>
+            <Text style={[styles.continueButtonText, !selectedTopic && styles.disabledText]}>Bắt đầu luyện nói</Text>
+            <Text style={[styles.continueArrow, !selectedTopic && styles.disabledText]}>→</Text>
+          </PressableScale>
         </View>
       </View>
     </SafeAreaView>
@@ -144,9 +134,13 @@ const styles = StyleSheet.create({
   },
   backButton: {
     alignItems: 'center',
-    height: 44,
+    backgroundColor: COLORS.card,
+    borderColor: '#344578',
+    borderRadius: 15,
+    borderWidth: 1,
+    height: 46,
     justifyContent: 'center',
-    width: 34,
+    width: 46,
   },
   backArrow: {
     color: COLORS.white,
@@ -160,7 +154,7 @@ const styles = StyleSheet.create({
   brand: {
     color: COLORS.white,
     fontFamily: 'serif',
-    fontSize: 31,
+    fontSize: 28,
     fontStyle: 'italic',
     letterSpacing: -2,
   },
@@ -172,7 +166,7 @@ const styles = StyleSheet.create({
   },
   intro: {
     marginBottom: 18,
-    marginTop: 20,
+    marginTop: 26,
   },
   title: {
     color: COLORS.white,
@@ -190,28 +184,30 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   topicListContent: {
-    gap: 11,
-    paddingBottom: 16,
+    gap: 10,
+    paddingBottom: 20,
     paddingTop: 2,
   },
   topicCard: {
     alignItems: 'center',
-    borderColor: 'transparent',
-    borderRadius: 10,
-    borderWidth: 2,
+    backgroundColor: COLORS.card,
+    borderColor: '#344578',
+    borderRadius: 19,
+    borderWidth: 1,
     flexDirection: 'row',
-    minHeight: 66,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    minHeight: 72,
+    paddingHorizontal: 15,
+    paddingVertical: 11,
   },
   topicCardSelected: {
-    borderColor: COLORS.white,
+    backgroundColor: COLORS.cardSelected,
+    borderColor: COLORS.cardSelected,
   },
-  topicCardPressed: {
-    opacity: 0.82,
+  selectedTopicText: {
+    color: COLORS.navyText,
   },
   topicNumber: {
-    color: COLORS.navyText,
+    color: COLORS.mutedWhite,
     fontSize: 12,
     fontWeight: '700',
     marginRight: 13,
@@ -221,27 +217,28 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   topicVietnamese: {
-    color: COLORS.navyText,
-    fontFamily: 'serif',
+    color: COLORS.white,
     fontSize: 16,
     fontWeight: '700',
   },
   topicEnglish: {
-    color: COLORS.navyText,
+    color: COLORS.mutedWhite,
     fontSize: 12,
     marginTop: 2,
     opacity: 0.78,
   },
   topicChevron: {
-    color: COLORS.navyText,
+    color: COLORS.secondary,
     fontSize: 26,
     lineHeight: 28,
     marginLeft: 8,
   },
   footer: {
     backgroundColor: COLORS.background,
-    paddingBottom: 10,
-    paddingTop: 10,
+    borderTopColor: '#FFFFFF14',
+    borderTopWidth: 1,
+    paddingBottom: 12,
+    paddingTop: 14,
   },
   selectionHint: {
     color: COLORS.mutedWhite,
@@ -252,14 +249,22 @@ const styles = StyleSheet.create({
   continueButton: {
     alignItems: 'center',
     backgroundColor: COLORS.cardSelected,
-    borderRadius: 14,
+    borderRadius: 17,
     flexDirection: 'row',
     justifyContent: 'center',
-    minHeight: 52,
+    minHeight: 56,
     paddingHorizontal: 20,
+    shadowColor: '#8ABF26',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.2,
+    shadowRadius: 12,
+    elevation: 3,
   },
   continueButtonDisabled: {
     opacity: 0.48,
+  },
+  disabledText: {
+    color: COLORS.navyText,
   },
   continueButtonPressed: {
     opacity: 0.82,

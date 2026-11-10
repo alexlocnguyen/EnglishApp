@@ -4,21 +4,27 @@ import { useEffect, useState } from 'react';
 import { Image } from 'expo-image';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { BookOpen, History, GraduationCap, RotateCcw, Settings, ShieldCheck } from 'lucide';
+import { MorphIcon } from 'morphicons/react-native';
 import { LoginOnboardingFlow, type LoginProvider, type SurveyAnswers } from '@/components/LoginOnboardingFlow';
+import { PressableScale } from '@/components/PressableScale';
 import { authService } from '@/services/auth-service';
 import { getCurrentLearningUser } from '@/services/learning-api';
 import type { AuthUser } from '@/services/auth-provider';
 
 const COLORS = {
-  background: '#142052',
+  background: '#111A3E',
   primary: '#8ABF26',
-  secondary: '#A8D65A',
-  white: '#FFFFFF',
-  mutedWhite: '#E8EAF2',
+  secondary: '#B4E66B',
+  white: '#F8FAFF',
+  mutedWhite: '#B8C2DF',
+  surface: '#1A2753',
+  border: '#344578',
 };
 
 type MenuItem = {
   label: string;
+  icon: typeof BookOpen;
   width: `${number}%`;
   color: string;
   href?: Href;
@@ -28,38 +34,40 @@ type MenuItem = {
 const MENU_ITEMS: MenuItem[] = [
   {
     label: 'Luyện tập',
+    icon: BookOpen,
     width: '100%',
     color: COLORS.primary,
     href: '/TrangChonChuDe' as Href,
   },
-  { label: 'Lịch sử', width: '88%', color: COLORS.secondary, href: '/TrangLichSu' as Href },
-  { label: 'Chương trình học', width: '82%', color: COLORS.secondary, href: '/TrangBaiHoc' as Href },
-  { label: 'Ôn tập', width: '76%', color: COLORS.secondary, href: '/TrangTuVung' as Href },
-  { label: 'Quản trị', width: '70%', color: COLORS.secondary, href: '/TrangQuanTri' as Href, adminOnly: true },
-  { label: 'Cài đặt', width: '64%', color: COLORS.secondary, href: '/TrangCaiDat' as Href },
+  { label: 'Lịch sử', icon: History, width: '88%', color: COLORS.secondary, href: '/TrangLichSu' as Href },
+  { label: 'Chương trình học', icon: GraduationCap, width: '82%', color: COLORS.secondary, href: '/TrangBaiHoc' as Href },
+  { label: 'Ôn tập', icon: RotateCcw, width: '76%', color: COLORS.secondary, href: '/TrangTuVung' as Href },
+  { label: 'Quản trị', icon: ShieldCheck, width: '70%', color: COLORS.secondary, href: '/TrangQuanTri' as Href, adminOnly: true },
+  { label: 'Cài đặt', icon: Settings, width: '64%', color: COLORS.secondary, href: '/TrangCaiDat' as Href },
 ];
 
 function SlantedMenuButton({
   label,
+  icon,
   width,
   color,
   href,
 }: MenuItem) {
-  const content = (
-    <Pressable
+  return (
+    <PressableScale
       accessibilityRole="button"
       accessibilityLabel={label}
       onPress={href ? () => router.push(href) : undefined}
-      style={({ pressed }) => [
-        styles.menuButton,
-        { width, opacity: pressed ? 0.82 : 1 },
-      ]}>
+      style={[styles.menuButton, { width }] }>
       <View style={[styles.buttonBody, { backgroundColor: color }]} />
       <View style={[styles.buttonTip, { borderTopColor: color }]} />
-      <Text style={styles.menuButtonText}>{label}</Text>
-    </Pressable>
+      <View style={styles.menuButtonContent}>
+        <MorphIcon icon={icon} size={21} color={COLORS.background} strokeWidth={2} spring="snappy" />
+        <Text style={styles.menuButtonText}>{label}</Text>
+      </View>
+      <Text style={styles.menuChevron}>›</Text>
+    </PressableScale>
   );
-  return content;
 }
 
 export default function HomeScreen() {
@@ -134,11 +142,15 @@ export default function HomeScreen() {
           </View>
 
           <View style={styles.hero}>
-            <Text style={styles.greeting}>Chào bạn!</Text>
+            <Text style={styles.eyebrow}>MỖI NGÀY TIẾN BỘ MỘT CHÚT</Text>
+            <Text style={styles.greeting}>Nói tiếng Anh tự tin hơn</Text>
             <Text style={styles.tagline}>
-              Cùng mình luyện tập ngay hôm nay!
+              Từng cuộc trò chuyện giúp bạn tiến gần hơn tới mục tiêu.
             </Text>
-            <Text style={styles.dailyGoal}>15 phút mỗi ngày</Text>
+            <View style={styles.goalPill}>
+              <View style={styles.goalDot} />
+              <Text style={styles.dailyGoal}>15 phút mỗi ngày</Text>
+            </View>
           </View>
 
           <View style={styles.menu}>
@@ -307,9 +319,9 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 480,
     flexGrow: 1,
-    paddingHorizontal: 24,
-    paddingTop: 18,
-    paddingBottom: 36,
+    paddingHorizontal: 22,
+    paddingTop: 14,
+    paddingBottom: 28,
   },
   brand: {
     color: COLORS.white,
@@ -325,12 +337,13 @@ const styles = StyleSheet.create({
   },
   loginButton: {
     alignItems: 'center',
-    borderColor: '#FFFFFF90',
-    borderRadius: 8,
+    backgroundColor: COLORS.surface,
+    borderColor: COLORS.border,
+    borderRadius: 15,
     borderWidth: 1,
     justifyContent: 'center',
-    minHeight: 40,
-    minWidth: 92,
+    minHeight: 46,
+    minWidth: 104,
     paddingHorizontal: 12,
   },
   loginButtonText: {
@@ -341,12 +354,12 @@ const styles = StyleSheet.create({
   avatarButton: {
     alignItems: 'center',
     backgroundColor: '#FFFFFF',
-    borderColor: '#FFFFFF90',
-    borderRadius: 18,
+    borderColor: COLORS.border,
+    borderRadius: 21,
     borderWidth: 1,
-    height: 38,
+    height: 44,
     justifyContent: 'center',
-    width: 38,
+    width: 44,
   },
   avatarInitial: {
     color: '#4285F4',
@@ -357,37 +370,62 @@ const styles = StyleSheet.create({
     color: '#1877F2',
   },
   hero: {
-    alignItems: 'center',
-    marginTop: 42,
+    alignItems: 'flex-start',
+    backgroundColor: COLORS.surface,
+    borderColor: COLORS.border,
+    borderRadius: 26,
+    borderWidth: 1,
+    marginTop: 22,
+    overflow: 'hidden',
+    padding: 21,
+    position: 'relative',
+  },
+  eyebrow: {
+    color: COLORS.secondary,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 1.2,
   },
   greeting: {
     color: COLORS.white,
     fontFamily: 'serif',
-    fontSize: 48,
-    fontStyle: 'italic',
-    lineHeight: 60,
-    textAlign: 'center',
+    fontSize: 32,
+    fontWeight: '700',
+    lineHeight: 39,
+    marginTop: 11,
   },
   tagline: {
     color: COLORS.mutedWhite,
-    fontFamily: 'serif',
-    fontSize: 17,
-    lineHeight: 25,
-    marginTop: 4,
-    textAlign: 'center',
+    fontSize: 14,
+    lineHeight: 21,
+    marginTop: 8,
+  },
+  goalPill: {
+    alignItems: 'center',
+    backgroundColor: '#B4E66B18',
+    borderColor: '#B4E66B42',
+    borderRadius: 30,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 14,
+    minHeight: 36,
+    paddingHorizontal: 12,
+  },
+  goalDot: {
+    backgroundColor: COLORS.secondary,
+    borderRadius: 4,
+    height: 7,
+    width: 7,
   },
   dailyGoal: {
     color: COLORS.secondary,
-    fontSize: 13,
-    fontWeight: '600',
-    letterSpacing: 1,
-    marginTop: 14,
-    textTransform: 'uppercase',
+    fontSize: 12,
+    fontWeight: '700',
   },
   menu: {
-    alignItems: 'flex-start',
-    gap: 14,
-    marginTop: 58,
+    gap: 10,
+    marginTop: 24,
     width: '100%',
   },
   homeFooter: {
@@ -622,32 +660,46 @@ const styles = StyleSheet.create({
   changeRoadmapButtonText: { color: COLORS.white, fontSize: 14, fontWeight: '700' },
   menuButton: {
     alignItems: 'center',
-    height: 54,
+    height: 58,
     justifyContent: 'center',
     position: 'relative',
-    width: '100%',
   },
   buttonBody: {
     bottom: 0,
     left: 0,
     position: 'absolute',
-    // Slight overlap with the angled tip hides Android's rasterized join seam.
     right: 32,
     top: 0,
   },
   buttonTip: {
     borderRightColor: 'transparent',
     borderRightWidth: 34,
-    borderTopWidth: 54,
+    borderTopWidth: 58,
     position: 'absolute',
     right: 0,
     top: 0,
     width: 0,
   },
+  menuButtonContent: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 10,
+    justifyContent: 'center',
+    paddingHorizontal: 42,
+    zIndex: 1,
+  },
   menuButtonText: {
-    color: COLORS.white,
+    color: COLORS.background,
     fontFamily: 'serif',
-    fontSize: 19,
-    textAlign: 'center',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  menuChevron: {
+    color: COLORS.background,
+    fontSize: 27,
+    lineHeight: 30,
+    position: 'absolute',
+    right: 37,
+    zIndex: 2,
   },
 });

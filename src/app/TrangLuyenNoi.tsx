@@ -1,18 +1,23 @@
+import ui from '../i18n/speaking.vi.json';
+import { SpeakingButton } from '../components/SpeakingButton';
 import { StatusBar } from 'expo-status-bar';
 import { router, useLocalSearchParams } from 'expo-router';
 import { AudioModule, setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus, useAudioStream, type AudioStreamBuffer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowRight, Eye, EyeOff, Languages, Mic, MicOff, Pause, PhoneOff, Play, Send, Sparkles, Volume2 } from 'lucide';
+import { Eye, EyeOff, Languages, Mic, Pause, PhoneOff, Play, Send, Sparkles, Volume2 } from 'lucide';
 import { MorphIcon } from 'morphicons/react-native';
 import {
   Linking,
+  AccessibilityInfo,
+  ActivityIndicator,
+  Animated,
   Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
-  Pressable,
   ScrollView,
+  FlatList,
   StyleSheet,
   Text,
   TextInput,
@@ -29,11 +34,11 @@ import { loadSpeechVoicePreference, type SpeechVoicePreference } from '../servic
 const COLORS = {
   background: '#142052',
   purple: '#8ABF26',
-  purpleDark: '#719D1F',
+  purpleDark: '#456514',
   white: '#FFFFFF',
   text: '#17234E',
   muted: '#D9DEEC',
-  red: '#D94D5D',
+  red: '#B52D43',
 };
 
 type LiveTurnItem = LiveVoiceTurn & { id: string; status: 'done' | 'error'; displayText?: string; error?: string };
@@ -43,9 +48,7 @@ function createPracticeSessionId(): string {
 }
 
 export default function SpeakingScreen() {
-  const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
-  const patternColumns = Math.max(8, Math.ceil(Math.min(viewportWidth, 650) / 34));
-  const patternRows = Math.ceil(viewportHeight / 34);
+  const { width } = useWindowDimensions();
   const params = useLocalSearchParams<{ topic?: string; prompt?: string; lessonId?: string }>();
   const topic = Array.isArray(params.topic) ? params.topic[0] : params.topic;
   const prompt = Array.isArray(params.prompt) ? params.prompt[0] : params.prompt;
@@ -68,7 +71,15 @@ export default function SpeakingScreen() {
   const webAudioUri = useRef<string | null>(null);
   const mounted = useRef(true);
   const micStartInProgress = useRef(false);
+  const [micPulse] = useState(() => new Animated.Value(0));
+  const [reduceMotion, setReduceMotion] = useState(true);
   const [listening, setListening] = useState(false);
+  const [hasListened, setHasListened] = useState(false);
+  const list = useRef<FlatList<LiveTurnItem>>(null);
+  const input = useRef<TextInput>(null);
+  const scrollPending = useRef(false);
+  const [selection, setSelection] = useState<{ start: number; end: number }>();
+  const [translationAttempt, retryTranslation] = useState(0);
   const [micStarting, setMicStarting] = useState(false);
   const [micPermissionDenied, setMicPermissionDenied] = useState(false);
   const [liveTurns, setLiveTurns] = useState<LiveTurnItem[]>([]);
@@ -88,6 +99,25 @@ export default function SpeakingScreen() {
   const [endConfirmationVisible, setEndConfirmationVisible] = useState(false);
   const [messageDraft, setMessageDraft] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
+
+  useEffect(() => {
+    void AccessibilityInfo.isReduceMotionEnabled().then(setReduceMotion);
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion);
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!listening || reduceMotion) {
+      micPulse.setValue(0);
+      return;
+    }
+    const animation = Animated.loop(Animated.sequence([
+      Animated.timing(micPulse, { toValue: 1, duration: 800, useNativeDriver: true }),
+      Animated.timing(micPulse, { toValue: 0, duration: 800, useNativeDriver: true }),
+    ]));
+    animation.start();
+    return () => animation.stop();
+  }, [listening, micPulse, reduceMotion]);
 
   const handleAudioBuffer = useCallback((buffer: AudioStreamBuffer) => {
     if (Platform.OS === 'web') return;
@@ -164,16 +194,17 @@ export default function SpeakingScreen() {
 
   const startWebRecording = useCallback(async () => {
     if (typeof window === 'undefined' || !window.isSecureContext) {
-      throw new Error('Trình duyệt chỉ cho phép ghi âm trên HTTPS hoặc localhost.');
+      throw new Error(ui.secure);
     }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      throw new Error('Trình duyệt này chưa hỗ trợ ghi âm. Hãy thử Chrome hoặc Edge mới nhất.');
+      throw new Error(ui.unsupportedBrowser);
     }
     const existingRecorder = webRecorder.current;
     if (existingRecorder?.state === 'paused') {
       existingRecorder.resume();
+      setHasListened(true);
       setListening(true);
-      setSpeechError('Đang ghi âm… hãy nói tiếng Anh theo chủ đề nhé.');
+      setSpeechError(ui.recording);
       return;
     }
 
@@ -212,7 +243,7 @@ export default function SpeakingScreen() {
         }
         if (!stream) throw lastError;
       }
-      if (!stream) throw new Error('Không thể mở luồng microphone.');
+      if (!stream) throw new Error(ui.streamFailed);
       if (!mounted.current) {
         stream.getTracks().forEach((track) => track.stop());
         return;
@@ -235,21 +266,22 @@ export default function SpeakingScreen() {
       });
       webRecorder.current = mediaRecorder;
       mediaRecorder.start(1000);
+      setHasListened(true);
       setListening(true);
-      setSpeechError('Đang ghi âm… hãy nói tiếng Anh theo chủ đề nhé.');
+      setSpeechError(ui.recording);
     } catch (error: unknown) {
       if (!mounted.current) return;
       const name = typeof error === 'object' && error !== null && 'name' in error ? String(error.name) : '';
       const detail = error instanceof Error ? error.message : String(error);
       setListening(false);
       const message = name === 'NotAllowedError' || name === 'SecurityError'
-        ? 'Trình duyệt chưa cấp quyền Microphone. Hãy cấp quyền cho trang rồi nhấn Mic để thử lại.'
+        ? ui.permissionBrowser
         : name === 'NotFoundError'
-          ? 'Không tìm thấy microphone trên máy tính.'
+          ? ui.noDevice
           : name === 'NotReadableError'
-            ? 'Brave không mở được thiết bị microphone.'
-            : detail || 'Không thể mở microphone trên trình duyệt.';
-      setSpeechError(name ? `${message} (${name}${detail ? `: ${detail}` : ''})` : message);
+            ? ui.deviceBusy
+            : detail || ui.cannotOpen;
+      setSpeechError(message);
     }
   }, []);
 
@@ -266,23 +298,24 @@ export default function SpeakingScreen() {
     const uri = await finishWebRecording();
     setListening(false);
     if (!uri) {
-      setSpeechError('Chưa có bản ghi âm. Nhấn mic rồi nói một câu tiếng Anh nhé.');
+      setSpeechError(ui.noAudio);
       return;
     }
-    setSpeechError('Đang nghe và trả lời…');
+    setSpeechError(ui.processing);
     try {
-      const result = await processWebAudioTurn(uri, topic ?? 'Luyện nói tự do');
+      const result = await processWebAudioTurn(uri, topic ?? ui.freeTopic);
       if (!result.transcript) {
-        setSpeechError('AI chưa nghe rõ câu vừa rồi. Hãy thử nói chậm hơn nhé.');
+        setSpeechError(ui.unclear);
         return;
       }
       const item: LiveTurnItem = { id: String(++turnId.current), ...result, displayText: result.transcript, status: 'done' };
       turnsRef.current = [...turnsRef.current, item];
+      scrollPending.current = true;
       setLiveTurns(turnsRef.current);
-      setSpeechError('AI đã phản hồi. Bạn có thể tiếp tục trò chuyện.');
+      setSpeechError(ui.replyReady);
       if (result.reply) void playSuggestedSentence(result.reply);
     } catch (error) {
-      setSpeechError(error instanceof Error ? error.message : 'AI chưa xử lý được câu vừa nói.');
+      setSpeechError(error instanceof Error ? error.message : ui.voiceError);
     } finally {
       URL.revokeObjectURL(uri);
       webAudioUri.current = null;
@@ -294,17 +327,18 @@ export default function SpeakingScreen() {
     if (!message || sendingMessage) return;
     setSendingMessage(true);
     setMessageDraft('');
-    setSpeechError('AI đang soạn câu trả lời…');
+    setSpeechError(ui.typing);
     try {
-      const result = await processTextVoiceTurn(message, topic ?? 'Luyện nói tự do');
+      const result = await processTextVoiceTurn(message, topic ?? ui.freeTopic);
       const item: LiveTurnItem = { id: String(++turnId.current), ...result, displayText: message, status: 'done' };
       turnsRef.current = [...turnsRef.current, item];
+      scrollPending.current = true;
       setLiveTurns(turnsRef.current);
-      setSpeechError('AI đã phản hồi. Hãy thử trả lời bằng tiếng Anh nhé.');
+      setSpeechError(ui.textReady);
       if (result.reply) void playSuggestedSentence(result.reply);
     } catch (error) {
       setMessageDraft(message);
-      setSpeechError(error instanceof Error ? error.message : 'AI chưa xử lý được tin nhắn này.');
+      setSpeechError(error instanceof Error ? error.message : ui.textError);
     } finally {
       setSendingMessage(false);
     }
@@ -320,15 +354,17 @@ export default function SpeakingScreen() {
         try {
           const audioBase64 = pcmChunksToWavBase64(chunks, sampleRate, channels);
           audioSegments.current[id] = audioBase64;
-          const result = await processLiveVoiceTurn(audioBase64, topic ?? 'Luyện nói tự do');
+          const result = await processLiveVoiceTurn(audioBase64, topic ?? ui.freeTopic);
           if (!mounted.current) return;
           if (!result.transcript) return;
           turnsRef.current = [...turnsRef.current, { id, ...result, status: 'done' }];
+          scrollPending.current = true;
           setLiveTurns(turnsRef.current);
           if (result.reply) void playSuggestedSentenceRef.current(result.reply);
         } catch (error) {
           if (!mounted.current) return;
-          turnsRef.current = [...turnsRef.current, { id, status: 'error', transcript: '', translation: '', reply: '', suggestions: [], feedback: '', error: error instanceof Error ? error.message : 'AI chưa xử lý được câu này.' }];
+          turnsRef.current = [...turnsRef.current, { id, status: 'error', transcript: '', translation: '', reply: '', suggestions: [], feedback: '', error: error instanceof Error ? error.message : ui.turnError }];
+          scrollPending.current = true;
           setLiveTurns(turnsRef.current);
         }
       });
@@ -351,48 +387,52 @@ export default function SpeakingScreen() {
     if (speechMs >= 350) submitSegment.current(chunks, sampleRate, channels);
   }
 
-  const timerMinutes = Math.floor(elapsedSeconds / 60);
-  const timerSeconds = elapsedSeconds % 60;
-  const timerLabel = `${timerMinutes}:${String(timerSeconds).padStart(2, '0')}`;
-
   const conversationContext = `${topic ?? ''} ${prompt ?? ''}`.toLowerCase();
   const phrase = /interview|position|phỏng vấn/.test(conversationContext)
-    ? 'Hi! Please have a seat. Can I get you a coffee or water?'
+    ? ui.openings.interview
     : /introduce yourself|giới thiệu bản thân/.test(conversationContext)
-      ? "Hi! It's nice to meet you. Could you tell me a little about yourself?"
+      ? ui.openings.introductions
       : /daily routine|thói quen/.test(conversationContext)
-        ? 'What does a typical day look like for you?'
+        ? ui.openings.routine
         : /coworker|colleague|đồng nghiệp/.test(conversationContext)
-          ? "Good morning! How's your week going so far?"
+          ? ui.openings.colleagues
           : /update|tiến độ/.test(conversationContext)
-            ? 'Could you give me a quick update on your project?'
+            ? ui.openings.project
             : /help|giúp đỡ/.test(conversationContext)
-              ? 'Could you give me a hand with this task?'
+              ? ui.openings.help
               : /repeat|nhắc lại/.test(conversationContext)
-                ? 'Sorry, could you say that again a little more slowly?'
+                ? ui.openings.repeat
                 : /meeting|cuộc họp/.test(conversationContext)
-                  ? 'Would you be available to schedule a meeting this week?'
+                  ? ui.openings.meeting
                   : /job|work|công việc/.test(conversationContext)
-                    ? 'How has work been going? What are you working on this week?'
-                    : 'Hello! What would you like to talk about today?';
+                    ? ui.openings.work
+                    : ui.openings.general;
 
   const hasCurrentTranslation = translationResult.phrase === phrase;
   const translation = hasCurrentTranslation ? translationResult.text : '';
   const translationError = hasCurrentTranslation ? translationResult.error : '';
-  const translationLoading = translationOn && !hasCurrentTranslation;
-
   useEffect(() => {
     if (!translationOn) return;
     const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+      setTranslationResult({ phrase, text: '', error: ui.translationTimeout });
+    }, 5000);
     void translateAiSpeech(phrase, controller.signal)
-      .then((translated) => setTranslationResult({ phrase, text: translated, error: '' }))
-      .catch((error: unknown) => {
-        if (!controller.signal.aborted) {
-          setTranslationResult({ phrase, text: '', error: error instanceof Error ? error.message : 'Chưa dịch được câu AI.' });
-        }
-      });
-    return () => controller.abort();
-  }, [phrase, translationOn]);
+      .then(text => {
+        if (!controller.signal.aborted) setTranslationResult({ phrase, text, error: text.trim() ? '' : ui.translationFailed });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setTranslationResult({ phrase, text: '', error: ui.translationFailed });
+      })
+      .finally(() => clearTimeout(timer));
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [phrase, translationOn, translationAttempt]);
+
+  function toggleTranslation() {
+    setTranslationResult({ phrase: '', text: '', error: '' });
+    setTranslationOn(value => !value);
+  }
 
   const startListening = useCallback(async () => {
     const alreadyRecording = Platform.OS === 'web'
@@ -401,7 +441,7 @@ export default function SpeakingScreen() {
     if (micStartInProgress.current || alreadyRecording || !mounted.current) return;
     micStartInProgress.current = true;
     setMicStarting(true);
-    setSpeechError('Đang bật microphone…');
+    setSpeechError(ui.starting);
     try {
       if (Platform.OS === 'web') {
         await startWebRecording();
@@ -409,24 +449,25 @@ export default function SpeakingScreen() {
       }
 
       if (!liveAudioStream) {
-        throw new Error('Thiết bị này chưa hỗ trợ thu âm trực tiếp.');
+        throw new Error(ui.unsupported);
       }
       const permission = await AudioModule.requestRecordingPermissionsAsync();
       if (!mounted.current) return;
       if (!permission.granted) {
         setMicPermissionDenied(true);
-        setSpeechError('Bạn cần cấp quyền Microphone để bắt đầu luyện nói.');
+        setSpeechError(ui.allow);
         return;
       }
       setMicPermissionDenied(false);
       await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
       if (!mounted.current) return;
       await liveAudioStream.start();
+      setHasListened(true);
       setListening(true);
-      setSpeechError('AI sẽ tự nhận câu khi bạn ngừng nói trong giây lát.');
+      setSpeechError(ui.autoDetect);
     } catch (error) {
       setListening(false);
-      setSpeechError(error instanceof Error ? error.message : 'Không thể bắt đầu ghi âm. Hãy kiểm tra quyền truy cập micro.');
+      setSpeechError(error instanceof Error ? error.message : ui.startFailed);
     } finally {
       micStartInProgress.current = false;
       if (mounted.current) setMicStarting(false);
@@ -449,7 +490,7 @@ export default function SpeakingScreen() {
       liveAudioStream.stop();
       flushCurrentUtterance();
       setListening(false);
-      setSpeechError('Đã tạm dừng. Nhấn mic để tiếp tục.');
+      setSpeechError(ui.paused);
     } else {
       await startListening();
     }
@@ -493,14 +534,14 @@ export default function SpeakingScreen() {
         transcript = turnsRef.current.map((turn) => turn.transcript).filter(Boolean).join(' ');
         if (!transcript) {
           setFinishing(false);
-          setSpeechError('Chưa nhận được câu nói nào. Hãy bật mic và nói một câu trước khi kết thúc.');
+          setSpeechError(ui.noTurn);
           return;
         }
       }
       const sessionId = createPracticeSessionId();
       await savePracticeSession({
         id: sessionId,
-        topic: topic ?? 'Luyện nói tự do',
+        topic: topic ?? ui.freeTopic,
         ...(params.lessonId ? { lessonId: Number(params.lessonId) } : {}),
         createdAt: new Date().toISOString(),
         durationSeconds: elapsedSeconds,
@@ -521,7 +562,7 @@ export default function SpeakingScreen() {
       router.replace({
         pathname: '/TrangPhanHoi',
         params: {
-          topic: topic ?? 'Luyện nói tự do',
+          topic: topic ?? ui.freeTopic,
           targetSentence: phrase,
           ...(audioUri ? { audioUri } : {}),
           ...(transcript ? { transcript } : {}),
@@ -532,7 +573,7 @@ export default function SpeakingScreen() {
       });
     } catch (error) {
       setFinishing(false);
-      setSpeechError(error instanceof Error ? `Không thể lưu buổi học: ${error.message}` : 'Không thể lưu buổi học. Hãy thử lại.');
+      setSpeechError(error instanceof Error ? ui.saveFailed + ' ' + error.message : ui.saveFailed);
     }
   }
 
@@ -541,16 +582,16 @@ export default function SpeakingScreen() {
     if (Platform.OS !== 'web') return { uri, headers: await getApiAuthHeaders() };
 
     const response = await requestApiResponse(getAiSpeechPath(text), {}, {
-      networkMessage: 'Không kết nối được backend Kokoro. Hãy kiểm tra backend đang chạy tại cổng 8000.',
-      httpErrorMessage: 'Backend Kokoro trả lỗi',
+      networkMessage: ui.voiceNetwork,
+      httpErrorMessage: ui.serverError,
     });
 
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.toLowerCase().startsWith('audio/')) {
-      throw new Error(`Backend không trả audio hợp lệ (Content-Type: ${contentType || 'không xác định'}).`);
+      throw new Error(ui.invalidAudio);
     }
     const audioBlob = await response.blob();
-    if (audioBlob.size < 44) throw new Error('Backend Kokoro trả về tệp WAV rỗng hoặc không hợp lệ.');
+    if (audioBlob.size < 44) throw new Error(ui.invalidAudio);
 
     const objectUrl = URL.createObjectURL(audioBlob);
     if (webSpeechObjectUrl.current) URL.revokeObjectURL(webSpeechObjectUrl.current);
@@ -571,7 +612,7 @@ export default function SpeakingScreen() {
       }
       speechPlayer.play();
     } catch (error) {
-      speakWithDeviceVoice(text, error instanceof Error ? `${error.message} Đang dùng giọng đọc trên thiết bị.` : 'Đang dùng giọng đọc trên thiết bị.');
+      speakWithDeviceVoice(text, error instanceof Error ? error.message + ' ' + ui.deviceVoice : ui.deviceVoice);
     }
   }
 
@@ -584,7 +625,7 @@ export default function SpeakingScreen() {
       return;
     }
     if (speechVoice === 'device') {
-      speakWithDeviceVoice(phrase, 'Đang sử dụng giọng đọc hệ thống.');
+      speakWithDeviceVoice(phrase, ui.systemVoice);
       return;
     }
     await playAiSpeech(phrase);
@@ -592,7 +633,7 @@ export default function SpeakingScreen() {
 
   async function playSuggestedSentence(text: string) {
     if (speechVoice === 'device') {
-      speakWithDeviceVoice(text, 'Đang sử dụng giọng đọc hệ thống.');
+      speakWithDeviceVoice(text, ui.systemVoice);
       return;
     }
     await playAiSpeech(text);
@@ -612,7 +653,7 @@ export default function SpeakingScreen() {
       onStopped: () => setSystemSpeaking(false),
       onError: () => {
         setSystemSpeaking(false);
-        setSpeechError('Trình duyệt không hỗ trợ giọng đọc. Hãy dùng Chrome hoặc Edge mới nhất.');
+        setSpeechError(ui.unsupportedSpeech);
       },
     });
   }
@@ -625,187 +666,184 @@ export default function SpeakingScreen() {
     if (!speechStatus.error || !pendingSpeechFallback.current) return;
     speakWithDeviceVoice(
       pendingSpeechFallback.current,
-      'Không tải được giọng Kokoro. Đang phát bằng giọng đọc trên thiết bị.',
+      ui.fallback,
     );
   }, [speechStatus.error, speechStatus.playing]);
 
   const starterReplies = /interview|position|phỏng vấn/.test(conversationContext)
-    ? [
-        "I'm applying for the marketing position. I have two years of experience.",
-        'I am applying for the sales job. I have strong communication skills.',
-        'I am here for the graphic design role. What are the main duties?',
-      ]
-    : /introduce yourself|giới thiệu bản thân/.test(conversationContext)
-      ? ['My name is Alex, and I work in technology.', 'I enjoy learning new skills and working with a team.', 'Would you like to hear about my experience?']
-      : /job|work|công việc/.test(conversationContext)
-        ? ['I work as a software developer.', 'This week, I am working on a new project.', 'My main responsibility is helping customers.']
-        : ['Could you tell me more about that?', 'That sounds interesting. What happened next?', 'I would be happy to help.'];
-  const suggestedReplies = [...liveTurns].reverse().find((turn) => turn.status === 'done' && turn.suggestions.length > 0)?.suggestions ?? starterReplies;
+    ? ui.replies.interview
+    : /introduce yourself|giới thiệu bản thân/.test(conversationContext) ? ui.replies.introductions
+    : /job|work|công việc/.test(conversationContext) ? ui.replies.work : ui.replies.general;
+  let suggestedReplies = starterReplies;
+  for (let i = liveTurns.length - 1; i >= 0; i--) {
+    if (liveTurns[i].suggestions.length) { suggestedReplies = liveTurns[i].suggestions; break; }
+  }
+
+  function insertSuggestion(text: string, offset = text.indexOf('___')) {
+    setMessageDraft(text);
+    const start = offset < 0 ? text.length : offset;
+    setSelection({ start, end: offset < 0 ? start : start + 3 });
+    requestAnimationFrame(() => input.current?.focus());
+  }
+
+  const notice = [ui.starting, ui.recording, ui.autoDetect, ui.paused, ui.typing, ui.replyReady, ui.textReady, ui.systemVoice].includes(speechError) ? '' : speechError;
+  const answered = liveTurns.some(turn => turn.status === 'done' && !!turn.transcript);
+  const micLabel = listening ? ui.pause : hasListened ? ui.resume : ui.listen;
+  const readLabel = speechStatus.playing || systemSpeaking ? ui.stop : ui.play;
+  const translationLabel = translationOn ? ui.hideTranslation : ui.showTranslation;
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
-      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.keyboardFrame}>
-        <View style={styles.page}>
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={[styles.keyboardFrame, width < 600 && styles.mobileFrame]}>
+        <View style={[styles.page, !liveTurns.length && styles.introPage]}>
           <View style={styles.header}>
-            <Pressable accessibilityRole="button" accessibilityLabel="Quay lại" onPress={() => router.back()} style={styles.backButton}>
-              <Text style={styles.backArrow}>‹</Text>
-            </Pressable>
-            <Image accessibilityLabel="Elevate AI" source={require('@/assets/images/elevate-mascot.png')} style={styles.brandAvatar} />
+            <SpeakingButton label={ui.back} onPress={() => router.back()} style={styles.backButton}><Text style={styles.backArrow}>‹</Text></SpeakingButton>
+            <Image accessible={false} source={require('@/assets/images/elevate-mascot.png')} style={styles.brandAvatar} />
             <View style={styles.headerCopy}>
-              <Text style={styles.brand}>Elevate</Text>
-              <Text numberOfLines={1} style={styles.topic}>{topic ?? 'Practice conversation'}</Text>
+              <Text style={styles.brand}>{ui.brand}</Text>
+              <Text numberOfLines={1} style={styles.topic}>{topic || ui.topic}</Text>
+              <Text style={styles.timerText}>{ui.timer} · {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:{String(elapsedSeconds % 60).padStart(2, '0')}</Text>
             </View>
             <View style={styles.headerActions}>
-              <View style={styles.timerPill}><Text style={styles.timerText}>{timerLabel}</Text></View>
-              <Pressable accessibilityRole="button" accessibilityLabel={tipsVisible ? 'Tắt tip góp ý' : 'Bật tip góp ý'} onPress={() => setTipsVisible((value) => !value)} style={styles.headerIconButton}>
-                <MorphIcon icon={tipsVisible ? EyeOff : Eye} size={18} color={COLORS.white} strokeWidth={2} spring="snappy" />
-              </Pressable>
-              <Pressable accessibilityRole="button" accessibilityLabel={translationOn ? 'Tắt bản dịch' : 'Bật bản dịch'} onPress={() => setTranslationOn((value) => !value)} style={styles.headerIconButton}>
-                <MorphIcon icon={Languages} size={18} color={COLORS.white} strokeWidth={2} spring="snappy" />
-              </Pressable>
-              <Pressable accessibilityRole="button" accessibilityLabel="Kết thúc buổi học" onPress={endSession} style={styles.headerIconButton}>
-                <MorphIcon icon={PhoneOff} size={18} color={COLORS.white} strokeWidth={2} spring="snappy" />
-              </Pressable>
+              <SpeakingButton tooltip label={tipsVisible ? ui.hideTips : ui.showTips} accessibilityState={{ selected: tipsVisible }} onPress={() => setTipsVisible(value => !value)} style={styles.headerIconButton}>
+                <MorphIcon icon={tipsVisible ? EyeOff : Eye} size={18} color={COLORS.white} />
+              </SpeakingButton>
+              <SpeakingButton tooltip label={translationLabel} accessibilityState={{ selected: translationOn }} onPress={toggleTranslation} style={styles.headerIconButton}>
+                <MorphIcon icon={Languages} size={18} color={COLORS.white} />
+              </SpeakingButton>
+              <SpeakingButton tooltip label={ui.end} onPress={endSession} style={styles.endButton}>
+                <MorphIcon icon={PhoneOff} size={18} color="#FFD3D9" />
+              </SpeakingButton>
             </View>
           </View>
 
-          <View pointerEvents="none" style={styles.dotsLayer}>
-            {Array.from({ length: patternColumns * patternRows }, (_, index) => (
-              <View key={index} style={[styles.dot, { left: 14 + (index % patternColumns) * 34, top: 10 + Math.floor(index / patternColumns) * 34 }]} />
-            ))}
-          </View>
-
-          <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} style={styles.chatScroll}>
+          <FlatList ref={list} keyboardShouldPersistTaps="handled" onContentSizeChange={() => {
+            if (scrollPending.current) {
+              scrollPending.current = false;
+              list.current?.scrollToEnd({ animated: !reduceMotion });
+            }
+          }} data={liveTurns} keyExtractor={turn => turn.id} initialNumToRender={6} windowSize={5}
+            contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} style={[styles.chatScroll, !liveTurns.length && styles.introScroll]}
+            ListHeaderComponent={<View style={{ gap: 14 }}>
             <View style={styles.missionCard}>
               <View style={styles.missionIcon}>
-                <MorphIcon icon={Sparkles} size={21} color={COLORS.white} strokeWidth={2} spring="snappy" />
+                <MorphIcon icon={Sparkles} size={21} color={COLORS.text} strokeWidth={2} spring="snappy" />
               </View>
               <View style={styles.missionCopy}>
-                <Text style={styles.missionLabel}>YOUR MISSION</Text>
-                <Text style={styles.missionText}>{prompt || `Practice a conversation about ${topic ?? 'everyday life'}.`}</Text>
+                <Text style={styles.missionLabel}>{ui.mission}</Text>
+                <Text style={styles.missionText}>{prompt || ui.missionDefault}</Text>
               </View>
+              <Text accessibilityLabel={ui.goal + ' ' + ui.goals[Number(answered)]} style={styles.goal}>{ui.goals[Number(answered)]}</Text>
             </View>
 
             <View style={styles.aiMessage}>
-              <Text style={styles.messageName}>ELEVATE · ENGLISH</Text>
+              <Text style={styles.messageName}>{ui.ai}</Text>
               <Text style={styles.englishText}>{phrase}</Text>
-              {translationOn ? (
-                <Text accessibilityLiveRegion="polite" style={styles.vietnameseText}>
-                  {translation || (translationLoading ? 'Đang dịch…' : translationError || 'Bản dịch sẽ hiện ở đây.')}
-                </Text>
-              ) : null}
+              {translationOn && <View accessibilityLiveRegion="polite" style={styles.translationSlot}>
+                {translation ? <Text style={styles.vietnameseText}>{translation}</Text> : translationError ?
+                  <><Text style={styles.vietnameseText}>{translationError}</Text><SpeakingButton label={ui.retry} onPress={() => {
+                    setTranslationResult({ phrase: '', text: '', error: '' }); retryTranslation(value => value + 1);
+                  }}><Text style={styles.messageActionText}>{ui.retry}</Text></SpeakingButton></> :
+                  <>{!reduceMotion && <ActivityIndicator size="small" color={COLORS.purpleDark} />}<Text style={styles.vietnameseText}>{ui.loadingTranslation}…</Text></>}
+              </View>}
               <View style={styles.messageActions}>
-                <Pressable accessibilityRole="button" onPress={() => void playSample()} style={styles.messageAction}>
-                  <MorphIcon icon={speechStatus.playing || systemSpeaking ? Pause : Play} size={14} color={COLORS.purple} strokeWidth={2} spring="snappy" />
-                  <Text style={styles.messageActionText}>{speechStatus.playing || systemSpeaking ? 'Stop' : 'Play'}</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" onPress={() => setTranslationOn((value) => !value)} style={styles.messageAction}>
-                  <MorphIcon icon={Languages} size={14} color={COLORS.purple} strokeWidth={2} spring="snappy" />
-                  <Text style={styles.messageActionText}>{translationOn ? 'Ẩn dịch' : 'Dịch'}</Text>
-                </Pressable>
+                <SpeakingButton label={readLabel} onPress={() => void playSample()} style={styles.messageAction}>
+                  {<MorphIcon icon={speechStatus.playing || systemSpeaking ? Pause : Play} size={16} color={COLORS.purpleDark} strokeWidth={2} spring="snappy" />}
+                  <Text style={styles.messageActionText}>{readLabel}</Text>
+                </SpeakingButton>
+                <SpeakingButton label={translationLabel} onPress={toggleTranslation} style={styles.messageAction}>
+                  <MorphIcon icon={Languages} size={16} color={COLORS.purpleDark} strokeWidth={2} spring="snappy" />
+                  <Text style={styles.messageActionText}>{translationLabel}</Text>
+                </SpeakingButton>
               </View>
             </View>
 
-            {liveTurns.map((turn) => (
+            </View>}
+            renderItem={({ item: turn }) => (
               <View key={turn.id} style={styles.turnGroup}>
                 {turn.displayText || turn.transcript ? (
                   <View style={styles.userMessage}>
-                    <Text style={styles.messageNameUser}>YOU</Text>
+                    <Text style={styles.messageNameUser}>{ui.you}</Text>
                     <Text style={styles.userMessageText}>{turn.displayText || turn.transcript}</Text>
-                    {turn.displayText && turn.displayText !== turn.transcript ? <Text style={styles.userEnglishVersion}>In English: {turn.transcript}</Text> : null}
+                    {tipsVisible && turn.displayText && turn.displayText !== turn.transcript ? <Text style={styles.userEnglishVersion}>{ui.english} · {turn.transcript}</Text> : null}
                     {translationOn && turn.translation ? <Text style={styles.userTranslation}>{turn.translation}</Text> : null}
                   </View>
                 ) : null}
                 {turn.reply ? (
                   <View style={styles.aiMessage}>
-                    <Text style={styles.messageName}>ELEVATE · ENGLISH</Text>
+                    <Text style={styles.messageName}>{ui.ai}</Text>
                     <Text style={styles.englishText}>{turn.reply}</Text>
-                    {tipsVisible && turn.feedback ? <Text style={styles.feedbackText}>Tip: {turn.feedback}</Text> : null}
+                    {tipsVisible && turn.feedback ? <Text style={styles.feedbackText}>{ui.feedback} · {turn.feedback}</Text> : null}
                     <View style={styles.messageActions}>
-                      <Pressable accessibilityRole="button" onPress={() => void playSuggestedSentence(turn.reply)} style={styles.messageAction}>
-                        <MorphIcon icon={Volume2} size={14} color={COLORS.purple} strokeWidth={2} spring="snappy" />
-                        <Text style={styles.messageActionText}>Play</Text>
-                      </Pressable>
-                      {translationOn && turn.translation ? <Text style={styles.messageActionText}>{turn.translation}</Text> : null}
+                      <SpeakingButton label={ui.play} onPress={() => void playSuggestedSentence(turn.reply)} style={styles.messageAction}>
+                        {<MorphIcon icon={Volume2} size={16} color={COLORS.purpleDark} strokeWidth={2} spring="snappy" />}
+                        <Text style={styles.messageActionText}>{ui.play}</Text>
+                      </SpeakingButton>
+
                     </View>
                   </View>
-                ) : turn.error ? <Text style={styles.errorMessage}>{turn.error}</Text> : null}
+                ) : turn.error ? <View><Text style={styles.errorMessage}>{turn.error}</Text></View> : null}
               </View>
-            ))}
-
-            {sendingMessage ? <Text style={styles.thinkingMessage}>Elevate đang trả lời…</Text> : null}
+            )}
+            ListFooterComponent={<View>
+            {!!notice && <Text accessibilityLiveRegion="polite" style={styles.errorMessage}>{notice}</Text>}
+            {sendingMessage ? <Text style={styles.thinkingMessage}>{ui.thinking}</Text> : null}
             {micPermissionDenied && Platform.OS !== 'web' ? (
-              <Pressable accessibilityRole="button" onPress={() => void Linking.openSettings()} style={styles.permissionSettingsButton}>
-                <Text style={styles.permissionSettingsText}>Mở cài đặt quyền microphone</Text>
-              </Pressable>
+              <SpeakingButton label={ui.permission} onPress={() => void Linking.openSettings()} style={styles.permissionSettingsButton}>
+                <Text style={styles.permissionSettingsText}>{ui.permission}</Text>
+              </SpeakingButton>
             ) : null}
-          </ScrollView>
+          </View>} />
 
           <View style={styles.composerPanel}>
             <View style={styles.suggestionsHeading}>
-              <View style={styles.suggestionsTitleRow}>
-                <MorphIcon icon={Sparkles} size={14} color={COLORS.muted} strokeWidth={2} spring="snappy" />
-                <Text style={styles.suggestionsTitle}>SUGGESTIONS</Text>
-              </View>
-              <Text style={styles.suggestionsHint}>Chạm mũi tên để trả lời</Text>
+              <Text style={styles.suggestionsTitle}>{ui.suggestions}</Text>
+              <Text style={styles.suggestionsHint}>{ui.chipHint}</Text>
             </View>
-            <View style={styles.suggestionList}>
-              {suggestedReplies.slice(0, 3).map((suggestion, index) => (
-                <View key={`${index}-${suggestion}`} style={styles.suggestionRow}>
-                  <Pressable accessibilityRole="button" accessibilityLabel={`Nghe gợi ý: ${suggestion}`} onPress={() => void playSuggestedSentence(suggestion)} style={styles.suggestionTextButton}>
-                    <Text numberOfLines={2} style={styles.suggestionText}>{suggestion}</Text>
-                  </Pressable>
-                  <Pressable accessibilityRole="button" accessibilityLabel={`Gửi câu trả lời: ${suggestion}`} disabled={sendingMessage} onPress={() => void sendTextMessage(suggestion)} style={styles.suggestionSend}>
-                    <MorphIcon icon={ArrowRight} size={17} color={COLORS.purple} strokeWidth={2} spring="snappy" />
-                  </Pressable>
-                </View>
-              ))}
-            </View>
-
+            <ScrollView horizontal keyboardShouldPersistTaps="handled" style={styles.chipScroll} contentContainerStyle={styles.suggestionList} showsHorizontalScrollIndicator={false}>
+              {suggestedReplies.slice(0, 3).map((sentence, i) => <View key={i + sentence} style={styles.chip}>
+                {sentence.split(/(___)/).map((part, j, parts) => part ? <SpeakingButton key={j}
+                  label={part === '___' ? ui.blank + ' · ' + ((j + 1) / 2) : ui.insert + ' · ' + sentence}
+                  disabled={sendingMessage} onPress={() => insertSuggestion(sentence, part === '___' ? parts.slice(0, j).join('').length : sentence.indexOf('___'))}
+                  style={part === '___' ? styles.blankButton : styles.chipPart}>
+                  <Text style={part === '___' ? styles.blankText : styles.suggestionText}>{part}</Text>
+                </SpeakingButton> : null)}
+              </View>)}
+            </ScrollView>
             <View style={styles.composerRow}>
-              <TextInput
-                accessibilityLabel="Nhập câu trả lời"
-                editable={!sendingMessage}
-                multiline
-                onChangeText={setMessageDraft}
-                onSubmitEditing={() => void sendTextMessage()}
-                placeholder="How do I say...? Type in your language."
-                placeholderTextColor="#9AA1B9"
-                returnKeyType="send"
-                style={styles.messageInput}
-                value={messageDraft}
-              />
-              <Pressable accessibilityRole="button" accessibilityLabel="Gửi tin nhắn" disabled={!messageDraft.trim() || sendingMessage} onPress={() => void sendTextMessage()} style={[styles.sendButton, (!messageDraft.trim() || sendingMessage) && styles.sendButtonDisabled]}>
-                <MorphIcon icon={Send} size={17} color={COLORS.white} strokeWidth={2} spring="snappy" />
-              </Pressable>
+              <TextInput ref={input} accessibilityLabel={ui.input} editable={!sendingMessage} multiline
+                selection={selection} onSelectionChange={() => setSelection(undefined)}
+                onChangeText={setMessageDraft} onSubmitEditing={() => void sendTextMessage()}
+                placeholder={ui.placeholder} placeholderTextColor="#586481" returnKeyType="send"
+                style={styles.messageInput} value={messageDraft} />
+              {!!messageDraft.trim() && <SpeakingButton label={ui.send} disabled={sendingMessage} onPress={() => void sendTextMessage()} style={styles.sendButton}>
+                <MorphIcon icon={Send} size={19} color={COLORS.white} />
+              </SpeakingButton>}
+              <View style={styles.micContainer}>
+                {listening && !reduceMotion && <Animated.View pointerEvents="none" style={[styles.micPulse, { opacity: micPulse.interpolate({ inputRange: [0, 1], outputRange: [0.5, 0] }), transform: [{ scale: micPulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.25] }) }] }]} />}
+                <SpeakingButton label={micLabel} accessibilityState={{ busy: micStarting, selected: listening }} disabled={micStarting || sendingMessage}
+                  onPress={() => void toggleListening()} style={[styles.micButton, listening ? styles.micButtonActive : hasListened && styles.micButtonPaused]}>
+                  {micStarting ? <ActivityIndicator size="small" color={COLORS.text} /> : <MorphIcon icon={listening || !hasListened ? Mic : Play} size={20} color={listening ? COLORS.white : COLORS.text} />}
+                </SpeakingButton>
+              </View>
             </View>
-
-            <View style={styles.bottomActions}>
-              <Text style={styles.micHint}>{micStarting ? 'Đang bật microphone…' : listening ? 'Đang nghe · chạm mic để gửi' : 'Trả lời bằng giọng nói'}</Text>
-              <Pressable accessibilityRole="button" accessibilityLabel={listening || micStarting ? 'Dừng và gửi câu vừa nói' : 'Bắt đầu ghi âm'} disabled={micStarting || sendingMessage} onPress={() => void toggleListening()} style={[styles.micButton, listening && styles.micButtonActive, (micStarting || sendingMessage) && styles.micButtonDisabled]}>
-                <MorphIcon icon={listening || micStarting ? MicOff : Mic} size={21} color={COLORS.white} strokeWidth={2} spring="snappy" />
-              </Pressable>
-              <Pressable accessibilityRole="button" accessibilityLabel="Kết thúc buổi luyện" onPress={endSession} style={styles.endButton}>
-                <MorphIcon icon={PhoneOff} size={17} color={COLORS.muted} strokeWidth={2} spring="snappy" />
-              </Pressable>
-            </View>
-            {speechError ? <Text accessibilityLiveRegion="polite" numberOfLines={1} style={styles.statusText}>{speechError}</Text> : null}
+            {listening && <Text accessibilityLiveRegion="polite" style={styles.micHint}>●　{ui.listening}</Text>}
           </View>
         </View>
 
-        <Modal animationType="fade" onRequestClose={() => setEndConfirmationVisible(false)} transparent visible={endConfirmationVisible}>
+        <Modal animationType={reduceMotion ? 'none' : 'fade'} onRequestClose={() => setEndConfirmationVisible(false)} transparent visible={endConfirmationVisible}>
           <View style={styles.confirmationOverlay}>
             <View accessibilityRole="alert" style={styles.confirmationCard}>
-              <Text style={styles.confirmationTitle}>Kết thúc luyện nói?</Text>
-              <Text style={styles.confirmationMessage}>Bạn có muốn kết thúc phiên luyện tập này không?</Text>
+              <Text style={styles.confirmationTitle}>{ui.endTitle}</Text>
+              <Text style={styles.confirmationMessage}>{ui.endMessage}</Text>
               <View style={styles.confirmationActions}>
-                <Pressable accessibilityRole="button" onPress={() => setEndConfirmationVisible(false)} style={({ pressed }) => [styles.confirmationButton, styles.cancelButton, pressed && styles.confirmationPressed]}>
-                  <Text style={styles.cancelButtonText}>Tiếp tục</Text>
-                </Pressable>
-                <Pressable accessibilityRole="button" onPress={() => void confirmEndSession()} disabled={finishing} style={({ pressed }) => [styles.confirmationButton, styles.finishButton, pressed && styles.confirmationPressed]}>
-                  <Text style={styles.finishButtonText}>{finishing ? 'Đang lưu…' : 'Kết thúc'}</Text>
-                </Pressable>
+                <SpeakingButton label={ui.continue} onPress={() => setEndConfirmationVisible(false)} style={({ pressed }) => [styles.confirmationButton, styles.cancelButton, pressed && styles.confirmationPressed]}>
+                  <Text style={styles.cancelButtonText}>{ui.continue}</Text>
+                </SpeakingButton>
+                <SpeakingButton label={ui.finish} onPress={() => void confirmEndSession()} disabled={finishing} style={({ pressed }) => [styles.confirmationButton, styles.finishButton, pressed && styles.confirmationPressed]}>
+                  <Text style={styles.finishButtonText}>{finishing ? ui.saving : ui.finish}</Text>
+                </SpeakingButton>
               </View>
             </View>
           </View>
@@ -816,39 +854,47 @@ export default function SpeakingScreen() {
 }
 
 const styles = StyleSheet.create({
+  micButtonPaused: { backgroundColor: '#E2E7F1' },
+  blankText: { color: '#D3F398', fontSize: 16, fontWeight: '800', backgroundColor: '#3C5045', paddingHorizontal: 4, borderRadius: 4 },
+  blankButton: { minWidth: 44, paddingHorizontal: 3 },
+  chipPart: { minWidth: 0, paddingHorizontal: 3 },
+  chip: { backgroundColor: '#27395D', borderColor: '#4A5C7E', borderWidth: 1, borderRadius: 14, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 8 },
+  chipScroll: { flexGrow: 0 },
+  translationSlot: { minHeight: 44, flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 4 },
+  goal: { fontSize: 13, fontWeight: '700', color: '#D3F398', backgroundColor: '#314563', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12 },
   safeArea: { backgroundColor: COLORS.background, flex: 1 },
-  keyboardFrame: { flex: 1 },
-  page: { alignSelf: 'center', backgroundColor: COLORS.background, flex: 1, maxWidth: 680, overflow: 'hidden', width: '100%' },
-  header: { alignItems: 'center', backgroundColor: COLORS.background, flexDirection: 'row', gap: 9, minHeight: 66, paddingHorizontal: 14, paddingVertical: 8, zIndex: 2 },
-  backButton: { alignItems: 'center', height: 42, justifyContent: 'center', width: 28 },
+  keyboardFrame: { flex: 1, justifyContent: 'center' },
+  mobileFrame: { justifyContent: 'flex-start' },
+  introPage: { flexBasis: 'auto', flexGrow: 0, flexShrink: 1, maxHeight: '100%' },
+  introScroll: { flexBasis: 'auto', flexGrow: 0, flexShrink: 1 },
+  page: { alignSelf: 'center', backgroundColor: COLORS.background, flex: 1, maxWidth: 760, maxHeight: 800, width: '100%' },
+  header: { alignItems: 'center', flexDirection: 'row', gap: 4, paddingHorizontal: 6, paddingVertical: 8, zIndex: 3 },
+  backButton: { width: 44, height: 44 },
   backArrow: { color: COLORS.white, fontFamily: 'serif', fontSize: 36, lineHeight: 40 },
-  brandAvatar: { backgroundColor: '#FFFFFF22', borderRadius: 19, height: 38, marginRight: 1, width: 38 },
-  headerCopy: { flex: 1 },
-  brand: { color: COLORS.white, fontFamily: 'serif', fontSize: 27, fontStyle: 'italic', letterSpacing: -1.6 },
-  topic: { color: '#D9DEEC', fontSize: 11, marginTop: -1 },
-  headerActions: { alignItems: 'center', flexDirection: 'row', gap: 6 },
-  timerPill: { backgroundColor: '#FFFFFF22', borderRadius: 16, paddingHorizontal: 9, paddingVertical: 6 },
-  timerText: { color: COLORS.white, fontSize: 11, fontWeight: '700' },
-  headerIconButton: { alignItems: 'center', borderRadius: 16, height: 34, justifyContent: 'center', width: 34 },
-  dotsLayer: { bottom: 0, left: 0, overflow: 'hidden', position: 'absolute', right: 0, top: 66 },
-  dot: { backgroundColor: '#A8D65A', borderRadius: 4, height: 7, opacity: 0.14, position: 'absolute', width: 7 },
+  brandAvatar: { backgroundColor: '#FFFFFF22', borderRadius: 22, width: 44, height: 44 },
+  headerCopy: { flex: 1, minWidth: 0, marginHorizontal: 4 },
+  brand: { color: COLORS.white, fontSize: 24, fontFamily: 'serif', fontStyle: 'italic' },
+  topic: { color: COLORS.white, fontSize: 13, fontWeight: '600' },
+  headerActions: { flexDirection: 'row', gap: 1 },
+  timerText: { color: COLORS.muted, fontSize: 12, fontVariant: ['tabular-nums'] },
+  headerIconButton: { width: 44, height: 44 },
   chatScroll: { flex: 1, zIndex: 1 },
-  content: { alignSelf: 'center', gap: 14, maxWidth: 620, paddingHorizontal: 17, paddingBottom: 18, paddingTop: 18, width: '100%' },
-  missionCard: { alignItems: 'stretch', backgroundColor: COLORS.white, borderRadius: 12, flexDirection: 'row', overflow: 'hidden' },
-  missionIcon: { alignItems: 'center', backgroundColor: COLORS.purple, justifyContent: 'center', minHeight: 74, width: 58 },
-  missionCopy: { flex: 1, justifyContent: 'center', paddingHorizontal: 13, paddingVertical: 11 },
-  missionLabel: { color: COLORS.text, fontSize: 10, fontWeight: '800', letterSpacing: 0.65 },
-  missionText: { color: '#39415A', fontSize: 13, lineHeight: 19, marginTop: 5 },
-  aiMessage: { alignSelf: 'flex-start', backgroundColor: COLORS.white, borderRadius: 12, elevation: 1, maxWidth: '94%', padding: 14, shadowColor: '#6473B4', shadowOpacity: 0.08, shadowRadius: 8, width: '100%' },
-  messageName: { color: '#667085', fontSize: 9, fontWeight: '800', letterSpacing: 0.8, marginBottom: 4 },
-  englishText: { color: '#17234E', fontSize: 15, lineHeight: 23 },
-  vietnameseText: { color: '#667085', fontSize: 13, lineHeight: 19, marginTop: 7 },
-  messageActions: { alignItems: 'center', borderTopColor: '#17234E18', borderTopWidth: 1, flexDirection: 'row', flexWrap: 'wrap', gap: 16, marginTop: 11, paddingTop: 8 },
-  messageAction: { alignItems: 'center', flexDirection: 'row', gap: 5, minHeight: 24 },
-  messageActionText: { color: COLORS.purpleDark, fontSize: 11 },
+  content: { paddingHorizontal: 14, paddingTop: 6, paddingBottom: 12, gap: 12, flexGrow: 1 },
+  missionCard: { alignItems: 'center', backgroundColor: '#23345D', borderColor: '#3D5076', borderWidth: 1, borderRadius: 14, padding: 11, gap: 10, flexDirection: 'row' },
+  missionIcon: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: '#B3DF64' },
+  missionCopy: { flex: 1 },
+  missionLabel: { color: '#C4ED82', fontSize: 12, fontWeight: '800', letterSpacing: 1 },
+  missionText: { color: COLORS.white, fontSize: 15, marginTop: 2 },
+  aiMessage: { backgroundColor: COLORS.white, borderRadius: 18, borderTopLeftRadius: 5, padding: 19, width: '96%', alignSelf: 'flex-start' },
+  messageName: { color: '#526079', fontSize: 12, fontWeight: '800', letterSpacing: 1, marginBottom: 7 },
+  englishText: { color: COLORS.text, fontSize: 21, lineHeight: 30, fontWeight: '600' },
+  vietnameseText: { color: '#515E72', fontSize: 15, lineHeight: 21, flexShrink: 1 },
+  messageActions: { borderTopWidth: 1, borderTopColor: '#DFE5EA', flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginTop: 8 },
+  messageAction: { flexDirection: 'row', gap: 6, paddingHorizontal: 5 },
+  messageActionText: { color: COLORS.purpleDark, fontSize: 14, fontWeight: '700' },
   turnGroup: { alignItems: 'stretch', gap: 10, width: '100%' },
   userMessage: { alignSelf: 'flex-end', backgroundColor: '#A8D65A', borderRadius: 12, maxWidth: '92%', padding: 13, width: '90%' },
-  messageNameUser: { color: '#354919', fontSize: 9, fontWeight: '800', letterSpacing: 0.8, marginBottom: 4 },
+  messageNameUser: { fontSize: 12, fontWeight: '800', color: '#354919' },
   userMessageText: { color: '#17234E', fontSize: 15, fontWeight: '600', lineHeight: 22 },
   userEnglishVersion: { color: '#354919', fontSize: 12, lineHeight: 18, marginTop: 6 },
   userTranslation: { borderTopColor: '#17234E35', borderTopWidth: 1, color: '#354919', fontSize: 12, lineHeight: 18, marginTop: 7, paddingTop: 6 },
@@ -857,27 +903,21 @@ const styles = StyleSheet.create({
   thinkingMessage: { alignSelf: 'flex-start', backgroundColor: '#FFFFFF', borderRadius: 12, color: '#667085', fontSize: 13, paddingHorizontal: 13, paddingVertical: 9 },
   permissionSettingsButton: { alignSelf: 'center', padding: 8 },
   permissionSettingsText: { color: '#A8D65A', fontSize: 12, fontWeight: '700', textDecorationLine: 'underline' },
-  composerPanel: { backgroundColor: '#1B2858', borderTopColor: '#FFFFFF24', borderTopWidth: 1, paddingBottom: 5, paddingHorizontal: 13, paddingTop: 8, zIndex: 2 },
-  suggestionsHeading: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginBottom: 5 },
-  suggestionsTitleRow: { alignItems: 'center', flexDirection: 'row', gap: 5 },
-  suggestionsTitle: { color: '#A8D65A', fontSize: 9, fontWeight: '800', letterSpacing: 0.8 },
-  suggestionsHint: { color: '#D9DEEC', fontSize: 9 },
-  suggestionList: { gap: 5, paddingBottom: 7 },
-  suggestionRow: { alignItems: 'center', backgroundColor: '#A8D65A', borderColor: '#A8D65A', borderRadius: 9, borderWidth: 1, flexDirection: 'row', minHeight: 35, paddingLeft: 10, width: '100%' },
-  suggestionTextButton: { flex: 1, justifyContent: 'center', minHeight: 37 },
-  suggestionText: { color: '#17234E', fontSize: 11, lineHeight: 16 },
-  suggestionSend: { alignItems: 'center', height: 36, justifyContent: 'center', width: 36 },
-  composerRow: { alignItems: 'center', backgroundColor: COLORS.white, borderColor: '#DFE3F3', borderRadius: 12, borderWidth: 1, flexDirection: 'row', minHeight: 45, paddingLeft: 12, paddingRight: 5 },
-  messageInput: { color: COLORS.text, flex: 1, fontSize: 13, maxHeight: 78, minHeight: 40, paddingBottom: 8, paddingTop: 9 },
-  sendButton: { alignItems: 'center', backgroundColor: COLORS.purple, borderRadius: 10, height: 34, justifyContent: 'center', width: 38 },
-  sendButtonDisabled: { backgroundColor: '#52618A' },
-  bottomActions: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', minHeight: 56, paddingHorizontal: 2 },
-  micHint: { color: COLORS.muted, flex: 1, fontSize: 11 },
-  micButton: { alignItems: 'center', backgroundColor: COLORS.purple, borderRadius: 24, height: 46, justifyContent: 'center', width: 46 },
+  composerPanel: { backgroundColor: '#1B2858', borderTopWidth: 1, borderTopColor: '#435278', paddingHorizontal: 12, paddingVertical: 6, gap: 4 },
+  suggestionsHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  suggestionsTitle: { fontSize: 12, letterSpacing: 1, fontWeight: '800', color: '#C4ED82' },
+  suggestionsHint: { fontSize: 12, color: COLORS.muted },
+  suggestionList: { gap: 8, alignItems: 'center', paddingVertical: 1 },
+  suggestionText: { color: '#EAF1F7', fontSize: 14 },
+  composerRow: { alignItems: 'center', backgroundColor: COLORS.white, borderRadius: 18, flexDirection: 'row', gap: 4, paddingHorizontal: 5, minHeight: 54 },
+  messageInput: { color: COLORS.text, flex: 1, minWidth: 0, fontSize: 15, maxHeight: 68, minHeight: 44, padding: 10 },
+  sendButton: { backgroundColor: '#233960', borderRadius: 14 },
+  micHint: { color: '#F9DCE1', fontSize: 12, paddingHorizontal: 3 },
+  micContainer: { width: 46, height: 46, justifyContent: 'center', alignItems: 'center' },
+  micPulse: { backgroundColor: COLORS.red, borderRadius: 25, height: 46, position: 'absolute', width: 46 },
+  micButton: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#ACE253' },
   micButtonActive: { backgroundColor: COLORS.red },
-  micButtonDisabled: { opacity: 0.55 },
-  endButton: { alignItems: 'center', height: 42, justifyContent: 'center', width: 48 },
-  statusText: { color: COLORS.muted, fontSize: 10, minHeight: 14, textAlign: 'center' },
+  endButton: { backgroundColor: '#543047', width: 44, height: 44 },
   confirmationOverlay: { alignItems: 'center', backgroundColor: '#080D20B8', flex: 1, justifyContent: 'center', padding: 24 },
   confirmationCard: { backgroundColor: COLORS.white, borderRadius: 20, maxWidth: 360, padding: 22, width: '100%' },
   confirmationTitle: { color: COLORS.text, fontSize: 20, fontWeight: '700' },
@@ -887,6 +927,6 @@ const styles = StyleSheet.create({
   cancelButton: { backgroundColor: '#EEF0F8' },
   finishButton: { backgroundColor: COLORS.purple },
   cancelButtonText: { color: COLORS.text, fontSize: 14, fontWeight: '700' },
-  finishButtonText: { color: COLORS.white, fontSize: 14, fontWeight: '700' },
+  finishButtonText: { fontSize: 14, fontWeight: '700', color: COLORS.text },
   confirmationPressed: { opacity: 0.78 },
 });

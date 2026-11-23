@@ -1,73 +1,33 @@
 import { StatusBar } from 'expo-status-bar';
-import { router, type Href } from 'expo-router';
+import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
-import { Image } from 'expo-image';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { HomeToday } from '../components/HomeToday';
+import ui from '../i18n/home.vi.json';
+import { palette } from '../components/PageFrame';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View, type PressableProps } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { BookOpen, History, GraduationCap, RotateCcw, Settings, ShieldCheck } from 'lucide';
+import { BookOpen, Clock, Mic, RotateCcw, Settings, ShieldCheck } from 'lucide';
 import { MorphIcon } from 'morphicons/react-native';
 import { LoginOnboardingFlow, type LoginProvider, type SurveyAnswers } from '@/components/LoginOnboardingFlow';
-import { PressableScale } from '@/components/PressableScale';
+
 import { authService } from '@/services/auth-service';
 import { getCurrentLearningUser } from '@/services/learning-api';
 import type { AuthUser } from '@/services/auth-provider';
 
-const COLORS = {
-  background: '#111A3E',
-  primary: '#8ABF26',
-  secondary: '#B4E66B',
-  white: '#F8FAFF',
-  mutedWhite: '#B8C2DF',
-  surface: '#1A2753',
-  border: '#344578',
-};
+const ITEMS = [
+  { title: ui.history, description: ui.historyDesc, icon: Clock, route: '/TrangLichSu' },
+  { title: ui.lessons, description: ui.lessonsDesc, icon: BookOpen, route: '/TrangBaiHoc' },
+  { title: ui.review, description: ui.reviewDesc, icon: RotateCcw, route: '/TrangTuVung' },
+  { title: ui.settings, description: ui.settingsDesc, icon: Settings, route: '/TrangCaiDat' },
+] as const;
 
-type MenuItem = {
-  label: string;
-  icon: typeof BookOpen;
-  width: `${number}%`;
-  color: string;
-  href?: Href;
-  adminOnly?: boolean;
-};
-
-const MENU_ITEMS: MenuItem[] = [
-  {
-    label: 'Luyện tập',
-    icon: BookOpen,
-    width: '100%',
-    color: COLORS.primary,
-    href: '/TrangChonChuDe' as Href,
-  },
-  { label: 'Lịch sử', icon: History, width: '88%', color: COLORS.secondary, href: '/TrangLichSu' as Href },
-  { label: 'Chương trình học', icon: GraduationCap, width: '82%', color: COLORS.secondary, href: '/TrangBaiHoc' as Href },
-  { label: 'Ôn tập', icon: RotateCcw, width: '76%', color: COLORS.secondary, href: '/TrangTuVung' as Href },
-  { label: 'Quản trị', icon: ShieldCheck, width: '70%', color: COLORS.secondary, href: '/TrangQuanTri' as Href, adminOnly: true },
-  { label: 'Cài đặt', icon: Settings, width: '64%', color: COLORS.secondary, href: '/TrangCaiDat' as Href },
-];
-
-function SlantedMenuButton({
-  label,
-  icon,
-  width,
-  color,
-  href,
-}: MenuItem) {
-  return (
-    <PressableScale
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={href ? () => router.push(href) : undefined}
-      style={[styles.menuButton, { width }] }>
-      <View style={[styles.buttonBody, { backgroundColor: color }]} />
-      <View style={[styles.buttonTip, { borderTopColor: color }]} />
-      <View style={styles.menuButtonContent}>
-        <MorphIcon icon={icon} size={21} color={COLORS.background} strokeWidth={2} spring="snappy" />
-        <Text style={styles.menuButtonText}>{label}</Text>
-      </View>
-      <Text style={styles.menuChevron}>›</Text>
-    </PressableScale>
-  );
+function HomeButton({ style, ...props }: PressableProps) {
+  const [focus, setFocus] = useState(false);
+  const [hover, setHover] = useState(false);
+  return <Pressable {...props} accessibilityRole="button" onFocus={() => setFocus(true)} onBlur={() => setFocus(false)}
+    onHoverIn={() => setHover(true)} onHoverOut={() => setHover(false)} style={state => [
+      styles.target, typeof style === 'function' ? style(state) : style, hover && styles.hover, state.pressed && styles.footerPressed, focus && styles.focus,
+    ]}/>;
 }
 
 export default function HomeScreen() {
@@ -122,59 +82,39 @@ export default function HomeScreen() {
         showsVerticalScrollIndicator={false}>
         <View style={styles.page}>
           <View style={styles.topBar}>
-            <Text accessibilityLabel="Elevate" style={styles.brand}>Elevate</Text>
+            <Text accessibilityLabel={ui.brand} style={styles.brand}>{ui.brand}</Text>
             {signedInUser ? (
-              <Pressable
+              <HomeButton
                 accessibilityRole="button"
-                accessibilityLabel="Mở hồ sơ người dùng"
+                accessibilityLabel={ui.openProfile}
                 onPress={() => setProfileView('overview')}
                 style={({ pressed }) => [styles.avatarButton, pressed && styles.footerPressed]}>
                 <Text style={styles.avatarInitial}>{(signedInUser.displayName || signedInUser.email || 'E').charAt(0).toUpperCase()}</Text>
-              </Pressable>
+              </HomeButton>
             ) : (
-              <Pressable
-                accessibilityRole="button"
+              <HomeButton
+                accessibilityLabel={ui.login}
                 onPress={() => setAuthFlowVisible(true)}
                 style={({ pressed }) => [styles.loginButton, pressed && styles.footerPressed]}>
-                <Text style={styles.loginButtonText}>Đăng nhập</Text>
-              </Pressable>
+                <Text style={styles.loginButtonText}>{ui.login}</Text>
+              </HomeButton>
             )}
           </View>
 
-          <View style={styles.hero}>
-            <Text style={styles.eyebrow}>MỖI NGÀY TIẾN BỘ MỘT CHÚT</Text>
-            <Text style={styles.greeting}>Nói tiếng Anh tự tin hơn</Text>
-            <Text style={styles.tagline}>
-              Từng cuộc trò chuyện giúp bạn tiến gần hơn tới mục tiêu.
-            </Text>
-            <View style={styles.goalPill}>
-              <View style={styles.goalDot} />
-              <Text style={styles.dailyGoal}>15 phút mỗi ngày</Text>
-            </View>
-          </View>
-
-          <View style={styles.menu}>
-            {MENU_ITEMS.filter((item) => !item.adminOnly || isAdmin).map((item) => (
-              <SlantedMenuButton key={item.label} {...item} />
-            ))}
-          </View>
-
-          <View style={styles.homeFooter}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Thông tin về ElevateEnglish"
-              onPress={() => setInfoVisible(true)}
-              style={({ pressed }) => [styles.infoButton, pressed && styles.footerPressed]}>
-              <Text style={styles.infoIcon}>i</Text>
-            </Pressable>
-
-            <View accessibilityLabel="Linh vật Elevate" style={styles.mascot}>
-              <Image
-                contentFit="contain"
-                source={require('@/assets/images/elevate-mascot.png')}
-                style={styles.mascotImage}
-              />
-            </View>
+          <HomeToday key={signedInUser?.uid ?? 'guest'} owner={signedInUser?.uid ?? null} name={signedInUser?.displayName?.trim()} goal={parseInt(profileAnswers.dailyTime ?? '', 10) || 15} />
+          <HomeButton accessibilityLabel={ui.start} onPress={() => router.push('/TrangChonChuDe')} style={styles.cta}>
+            <MorphIcon icon={Mic} size={22} color={palette.ink} strokeWidth={2} />
+            <Text style={styles.ctaText}>{ui.start}</Text>
+          </HomeButton>
+          <Text accessibilityRole="header" style={styles.section}>{ui.explore}</Text>
+          <View style={styles.grid}>{ITEMS.map(item => <HomeButton key={item.route} accessibilityLabel={item.title} accessibilityHint={item.description}
+            onPress={() => router.push(item.route)} style={styles.tile}>
+            <MorphIcon icon={item.icon} size={22} color={palette.green} strokeWidth={2}/>
+            <Text style={styles.tileTitle}>{item.title}</Text><Text style={styles.tileCopy}>{item.description}</Text>
+          </HomeButton>)}</View>
+          <View style={styles.links}>
+            <HomeButton accessibilityLabel={ui.info} style={styles.link} onPress={() => setInfoVisible(true)}><Text style={styles.linkText}>{ui.about}</Text></HomeButton>
+            {isAdmin && <HomeButton accessibilityLabel={ui.admin} style={styles.link} onPress={() => router.push('/TrangQuanTri')}><MorphIcon icon={ShieldCheck} color={palette.green} size={16}/><Text style={styles.linkText}>{ui.admin}</Text></HomeButton>}
           </View>
         </View>
       </ScrollView>
@@ -186,16 +126,17 @@ export default function HomeScreen() {
         visible={infoVisible}>
         <View style={styles.infoOverlay}>
           <View accessibilityRole="alert" style={styles.infoCard}>
-            <Text style={styles.infoTitle}>Về ElevateEnglish</Text>
+            <Text style={styles.infoTitle}>{ui.about}</Text>
             <Text style={styles.infoDescription}>
-              Ứng dụng giúp bạn luyện nói tiếng Anh mỗi ngày qua các chủ đề gần gũi, từ vựng và phần phản hồi sau buổi học.
+              {ui.aboutBody}
             </Text>
-            <Pressable
+            <HomeButton
               accessibilityRole="button"
               onPress={() => setInfoVisible(false)}
-              style={({ pressed }) => [styles.infoCloseButton, pressed && styles.footerPressed]}>
-              <Text style={styles.infoCloseText}>Đã hiểu</Text>
-            </Pressable>
+              accessibilityLabel={ui.ok}
+                style={({ pressed }) => [styles.infoCloseButton, pressed && styles.footerPressed]}>
+              <Text style={styles.infoCloseText}>{ui.ok}</Text>
+            </HomeButton>
           </View>
         </View>
       </Modal>
@@ -224,17 +165,18 @@ export default function HomeScreen() {
                 </View>
                 <View style={styles.profileIdentity}>
                   <Text style={styles.profileName}>{signedInUser?.displayName || signedInUser?.email}</Text>
-                  <Text style={styles.profileProvider}>Tài khoản Elevate</Text>
+                  <Text style={styles.profileProvider}>{ui.account}</Text>
                 </View>
               </View>
-              <Pressable
+              <HomeButton
                 accessibilityRole="button"
                 onPress={() => setProfileView('personal')}
+                accessibilityLabel={ui.personal}
                 style={({ pressed }) => [styles.personalInfoButton, pressed && styles.footerPressed]}>
-                <Text style={styles.personalInfoText}>Thông tin cá nhân</Text>
+                <Text style={styles.personalInfoText}>{ui.personal}</Text>
                 <Text style={styles.personalInfoArrow}>›</Text>
-              </Pressable>
-              <Pressable
+              </HomeButton>
+              <HomeButton
                 accessibilityRole="button"
                 onPress={() => {
                   void authService.logout().finally(() => {
@@ -242,62 +184,66 @@ export default function HomeScreen() {
                     setProfileView(null);
                   });
                 }}
+                accessibilityLabel={ui.logout}
                 style={({ pressed }) => [styles.logoutButton, pressed && styles.footerPressed]}>
-                <Text style={styles.logoutButtonText}>Đăng xuất</Text>
-              </Pressable>
-              <Pressable
+                <Text style={styles.logoutButtonText}>{ui.logout}</Text>
+              </HomeButton>
+              <HomeButton
                 accessibilityRole="button"
                 onPress={() => setProfileView(null)}
+                accessibilityLabel={ui.close}
                 style={({ pressed }) => [styles.modalCancelButton, pressed && styles.footerPressed]}>
-                <Text style={styles.modalCancelText}>Đóng</Text>
-              </Pressable>
+                <Text style={styles.modalCancelText}>{ui.close}</Text>
+              </HomeButton>
             </View>
           ) : (
             <View accessibilityRole="alert" style={styles.infoCard}>
-              <Pressable
+              <HomeButton
                 accessibilityRole="button"
                 onPress={() => setProfileView('overview')}
+                accessibilityLabel={ui.profileBack}
                 style={({ pressed }) => [styles.profileBackButton, pressed && styles.footerPressed]}>
-                <Text style={styles.profileBackText}>‹  Hồ sơ</Text>
-              </Pressable>
-              <Text style={styles.infoTitle}>Thông tin cá nhân</Text>
+                <Text style={styles.profileBackText}>{ui.profileBack}</Text>
+              </HomeButton>
+              <Text style={styles.infoTitle}>{ui.personal}</Text>
               <View style={styles.personalInfoRow}>
-                <Text style={styles.personalInfoLabel}>Tên hiển thị</Text>
+                <Text style={styles.personalInfoLabel}>{ui.displayName}</Text>
                 <Text style={styles.personalInfoValue}>{signedInUser?.displayName || signedInUser?.email}</Text>
               </View>
               <View style={styles.personalInfoRow}>
-                <Text style={styles.personalInfoLabel}>Đăng nhập bằng</Text>
-                <Text style={styles.personalInfoValue}>Email và mật khẩu</Text>
+                <Text style={styles.personalInfoLabel}>{ui.method}</Text>
+                <Text style={styles.personalInfoValue}>{ui.email}</Text>
               </View>
               <View style={styles.personalInfoRow}>
-                <Text style={styles.personalInfoLabel}>Kinh nghiệm tiếng Anh</Text>
-                <Text style={styles.personalInfoValue}>{profileAnswers.experience ?? 'Chưa cung cấp'}</Text>
+                <Text style={styles.personalInfoLabel}>{ui.experience}</Text>
+                <Text style={styles.personalInfoValue}>{profileAnswers.experience ?? ui.missing}</Text>
               </View>
               <View style={styles.personalInfoRow}>
-                <Text style={styles.personalInfoLabel}>Khó khăn muốn cải thiện</Text>
-                <Text style={styles.personalInfoValue}>{profileAnswers.difficulties?.join(', ') || 'Chưa cung cấp'}</Text>
+                <Text style={styles.personalInfoLabel}>{ui.difficulties}</Text>
+                <Text style={styles.personalInfoValue}>{profileAnswers.difficulties?.join(', ') || ui.missing}</Text>
               </View>
               <View style={styles.personalInfoRow}>
-                <Text style={styles.personalInfoLabel}>Thời gian học mỗi ngày</Text>
-                <Text style={styles.personalInfoValue}>{profileAnswers.dailyTime ?? 'Chưa cung cấp'}</Text>
+                <Text style={styles.personalInfoLabel}>{ui.dailyTime}</Text>
+                <Text style={styles.personalInfoValue}>{profileAnswers.dailyTime ?? ui.missing}</Text>
               </View>
               <View style={styles.personalInfoRow}>
-                <Text style={styles.personalInfoLabel}>Trình độ hiện tại</Text>
-                <Text style={styles.personalInfoValue}>{profileAnswers.level ?? 'Chưa cung cấp'}</Text>
+                <Text style={styles.personalInfoLabel}>{ui.level}</Text>
+                <Text style={styles.personalInfoValue}>{profileAnswers.level ?? ui.missing}</Text>
               </View>
               <View style={styles.personalInfoRow}>
-                <Text style={styles.personalInfoLabel}>Mục đích học</Text>
-                <Text style={styles.personalInfoValue}>{profileAnswers.purpose ?? 'Chưa cung cấp'}</Text>
+                <Text style={styles.personalInfoLabel}>{ui.purpose}</Text>
+                <Text style={styles.personalInfoValue}>{profileAnswers.purpose ?? ui.missing}</Text>
               </View>
-              <Pressable
+              <HomeButton
                 accessibilityRole="button"
                 onPress={() => {
                   setProfileView(null);
                   setAuthFlowVisible(true);
                 }}
+                accessibilityLabel={ui.change}
                 style={({ pressed }) => [styles.changeRoadmapButton, pressed && styles.footerPressed]}>
-                <Text style={styles.changeRoadmapButtonText}>Thay đổi lộ trình</Text>
-              </Pressable>
+                <Text style={styles.changeRoadmapButtonText}>{ui.change}</Text>
+              </HomeButton>
             </View>
           )}
         </View>
@@ -307,9 +253,15 @@ export default function HomeScreen() {
 }
 
 const styles = StyleSheet.create({
+  target:{minHeight:44,minWidth:44},hover:{outlineColor:'#6685A2',outlineWidth:1,outlineStyle:'solid'},focus:{outlineColor:'#659818',outlineWidth:3,outlineStyle:'solid',outlineOffset:-3},
+  cta:{minHeight:58,backgroundColor:palette.green,borderRadius:18,flexDirection:'row',gap:12,alignItems:'center',justifyContent:'center',marginTop:16},
+  ctaText:{color:palette.ink,fontWeight:'800',fontSize:18},section:{fontSize:21,fontWeight:'700',color:palette.white,marginTop:24,marginBottom:12},
+  grid:{flexDirection:'row',flexWrap:'wrap',justifyContent:'space-between',rowGap:12},tile:{width:'48.5%',padding:16,minHeight:122,backgroundColor:palette.surface,borderRadius:18,borderWidth:1,borderColor:palette.border},
+  tileTitle:{color:palette.white,fontSize:17,fontWeight:'700',marginTop:10},tileCopy:{fontSize:13,lineHeight:19,color:palette.muted,marginTop:3},
+  links:{marginTop:12,flexDirection:'row',justifyContent:'space-between'},link:{flexDirection:'row',alignItems:'center',gap:8},linkText:{fontSize:13,color:palette.muted},
   safeArea: {
     flex: 1,
-    backgroundColor: COLORS.background,
+    backgroundColor: palette.background,
   },
   scrollContent: {
     flexGrow: 1,
@@ -317,28 +269,29 @@ const styles = StyleSheet.create({
   page: {
     alignSelf: 'center',
     width: '100%',
-    maxWidth: 480,
+    maxWidth: 640,
     flexGrow: 1,
-    paddingHorizontal: 22,
+    paddingHorizontal: 18,
     paddingTop: 14,
     paddingBottom: 28,
   },
   brand: {
-    color: COLORS.white,
+    color: palette.white,
     fontFamily: 'serif',
     fontSize: 34,
     fontStyle: 'italic',
     letterSpacing: -2,
   },
   topBar: {
+    marginBottom: 16,
     alignItems: 'center',
     flexDirection: 'row',
     justifyContent: 'space-between',
   },
   loginButton: {
     alignItems: 'center',
-    backgroundColor: COLORS.surface,
-    borderColor: COLORS.border,
+    backgroundColor: palette.surface,
+    borderColor: palette.border,
     borderRadius: 15,
     borderWidth: 1,
     justifyContent: 'center',
@@ -347,14 +300,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   loginButtonText: {
-    color: COLORS.white,
+    color: palette.white,
     fontSize: 12,
     fontWeight: '600',
   },
   avatarButton: {
     alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-    borderColor: COLORS.border,
+    backgroundColor: palette.green,
+    borderColor: palette.border,
     borderRadius: 21,
     borderWidth: 1,
     height: 44,
@@ -362,114 +315,9 @@ const styles = StyleSheet.create({
     width: 44,
   },
   avatarInitial: {
-    color: '#4285F4',
+    color: palette.ink,
     fontSize: 19,
     fontWeight: '800',
-  },
-  facebookInitial: {
-    color: '#1877F2',
-  },
-  hero: {
-    alignItems: 'flex-start',
-    backgroundColor: COLORS.surface,
-    borderColor: COLORS.border,
-    borderRadius: 26,
-    borderWidth: 1,
-    marginTop: 22,
-    overflow: 'hidden',
-    padding: 21,
-    position: 'relative',
-  },
-  eyebrow: {
-    color: COLORS.secondary,
-    fontSize: 9,
-    fontWeight: '800',
-    letterSpacing: 1.2,
-  },
-  greeting: {
-    color: COLORS.white,
-    fontFamily: 'serif',
-    fontSize: 32,
-    fontWeight: '700',
-    lineHeight: 39,
-    marginTop: 11,
-  },
-  tagline: {
-    color: COLORS.mutedWhite,
-    fontSize: 14,
-    lineHeight: 21,
-    marginTop: 8,
-  },
-  goalPill: {
-    alignItems: 'center',
-    backgroundColor: '#B4E66B18',
-    borderColor: '#B4E66B42',
-    borderRadius: 30,
-    borderWidth: 1,
-    flexDirection: 'row',
-    gap: 8,
-    marginTop: 14,
-    minHeight: 36,
-    paddingHorizontal: 12,
-  },
-  goalDot: {
-    backgroundColor: COLORS.secondary,
-    borderRadius: 4,
-    height: 7,
-    width: 7,
-  },
-  dailyGoal: {
-    color: COLORS.secondary,
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  menu: {
-    gap: 10,
-    marginTop: 24,
-    width: '100%',
-  },
-  homeFooter: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginTop: 'auto',
-    height: 196,
-    overflow: 'hidden',
-    position: 'relative',
-  },
-  infoButton: {
-    alignItems: 'center',
-    alignSelf: 'flex-end',
-    justifyContent: 'center',
-    marginBottom: 14,
-    minHeight: 44,
-    width: 44,
-    zIndex: 2,
-  },
-  infoIcon: {
-    borderColor: '#E8EAF2B0',
-    borderRadius: 14,
-    borderWidth: 1.4,
-    color: COLORS.mutedWhite,
-    fontFamily: 'serif',
-    fontSize: 17,
-    fontStyle: 'italic',
-    fontWeight: '600',
-    height: 28,
-    lineHeight: 25,
-    textAlign: 'center',
-    width: 28,
-  },
-  mascot: {
-    bottom: -25,
-    position: 'absolute',
-    right: -23,
-    height: 205,
-    width: 205,
-  },
-  mascotImage: {
-    height: '100%',
-    width: '100%',
   },
   footerPressed: {
     opacity: 0.76,
@@ -490,8 +338,7 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   infoTitle: {
-    color: COLORS.background,
-    fontFamily: 'serif',
+    color: palette.background,
     fontSize: 23,
     fontWeight: '700',
   },
@@ -504,7 +351,7 @@ const styles = StyleSheet.create({
   infoCloseButton: {
     alignItems: 'center',
     alignSelf: 'flex-end',
-    backgroundColor: COLORS.primary,
+    backgroundColor: palette.green,
     borderRadius: 12,
     justifyContent: 'center',
     marginTop: 20,
@@ -512,7 +359,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
   },
   infoCloseText: {
-    color: COLORS.white,
+    color: palette.ink,
     fontSize: 14,
     fontWeight: '700',
   },
@@ -521,20 +368,13 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
     justifyContent: 'center',
     marginTop: 8,
-    minHeight: 40,
+    minHeight: 44,
     paddingHorizontal: 16,
   },
   modalCancelText: {
     color: '#536078',
     fontSize: 14,
     fontWeight: '600',
-  },
-  previewNote: {
-    color: '#7A8498',
-    fontSize: 11,
-    lineHeight: 17,
-    marginTop: 16,
-    textAlign: 'center',
   },
   profileHeading: {
     alignItems: 'center',
@@ -543,14 +383,14 @@ const styles = StyleSheet.create({
   },
   profileAvatar: {
     alignItems: 'center',
-    backgroundColor: '#EEF3FF',
+    backgroundColor: palette.green,
     borderRadius: 24,
     height: 48,
     justifyContent: 'center',
     width: 48,
   },
   profileAvatarInitial: {
-    color: '#4285F4',
+    color: palette.ink,
     fontSize: 22,
     fontWeight: '800',
   },
@@ -558,7 +398,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   profileName: {
-    color: COLORS.background,
+    color: palette.background,
     fontSize: 16,
     fontWeight: '700',
   },
@@ -566,30 +406,6 @@ const styles = StyleSheet.create({
     color: '#68738A',
     fontSize: 12,
     marginTop: 3,
-  },
-  streakCard: {
-    alignItems: 'center',
-    backgroundColor: '#FFF7E8',
-    borderColor: '#FFE2AD',
-    borderRadius: 16,
-    borderWidth: 1,
-    flexDirection: 'row',
-    gap: 13,
-    marginTop: 20,
-    padding: 15,
-  },
-  streakEmoji: {
-    fontSize: 32,
-  },
-  streakCount: {
-    color: '#9B5C00',
-    fontSize: 19,
-    fontWeight: '800',
-  },
-  streakCaption: {
-    color: '#815F30',
-    fontSize: 12,
-    marginTop: 2,
   },
   personalInfoButton: {
     alignItems: 'center',
@@ -601,12 +417,12 @@ const styles = StyleSheet.create({
     minHeight: 50,
   },
   personalInfoText: {
-    color: COLORS.background,
+    color: palette.background,
     fontSize: 14,
     fontWeight: '600',
   },
   personalInfoArrow: {
-    color: '#7A8498',
+    color: '#526078',
     fontSize: 25,
   },
   logoutButton: {
@@ -614,7 +430,7 @@ const styles = StyleSheet.create({
     alignSelf: 'flex-start',
     justifyContent: 'center',
     marginTop: 8,
-    minHeight: 40,
+    minHeight: 44,
     paddingHorizontal: 2,
   },
   logoutButtonText: {
@@ -639,67 +455,23 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
   },
   personalInfoLabel: {
-    color: '#7A8498',
+    color: '#526078',
     fontSize: 12,
   },
   personalInfoValue: {
-    color: COLORS.background,
+    color: palette.background,
     fontSize: 15,
     fontWeight: '600',
     marginTop: 5,
   },
   changeRoadmapButton: {
     alignItems: 'center',
-    backgroundColor: COLORS.primary,
+    backgroundColor: palette.green,
     borderRadius: 12,
     justifyContent: 'center',
     marginTop: 18,
     minHeight: 48,
     paddingHorizontal: 16,
   },
-  changeRoadmapButtonText: { color: COLORS.white, fontSize: 14, fontWeight: '700' },
-  menuButton: {
-    alignItems: 'center',
-    height: 58,
-    justifyContent: 'center',
-    position: 'relative',
-  },
-  buttonBody: {
-    bottom: 0,
-    left: 0,
-    position: 'absolute',
-    right: 32,
-    top: 0,
-  },
-  buttonTip: {
-    borderRightColor: 'transparent',
-    borderRightWidth: 34,
-    borderTopWidth: 58,
-    position: 'absolute',
-    right: 0,
-    top: 0,
-    width: 0,
-  },
-  menuButtonContent: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 10,
-    justifyContent: 'center',
-    paddingHorizontal: 42,
-    zIndex: 1,
-  },
-  menuButtonText: {
-    color: COLORS.background,
-    fontFamily: 'serif',
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  menuChevron: {
-    color: COLORS.background,
-    fontSize: 27,
-    lineHeight: 30,
-    position: 'absolute',
-    right: 37,
-    zIndex: 2,
-  },
+  changeRoadmapButtonText: { color: palette.ink, fontSize: 14, fontWeight: '700' },
 });

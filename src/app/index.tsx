@@ -107,8 +107,8 @@ export default function HomeScreen() {
             <Text style={styles.ctaText}>{ui.start}</Text>
           </HomeButton>
           <Text accessibilityRole="header" style={styles.section}>{ui.explore}</Text>
-          <View style={styles.grid}>{ITEMS.map(item => <HomeButton key={item.route} accessibilityLabel={item.title} accessibilityHint={item.description}
-            onPress={() => router.push(item.route)} style={styles.tile}>
+          <View style={styles.grid}>{ITEMS.filter(item => item.route !== '/TrangBaiHoc' || isAdmin).map(item => <HomeButton key={item.route} accessibilityLabel={item.title} accessibilityHint={item.description}
+            onPress={() => router.push(item.route)} style={[styles.tile, !isAdmin && item.route === '/TrangCaiDat' && styles.wideTile]}>
             <MorphIcon icon={item.icon} size={22} color={palette.green} strokeWidth={2}/>
             <Text style={styles.tileTitle}>{item.title}</Text><Text style={styles.tileCopy}>{item.description}</Text>
           </HomeButton>)}</View>
@@ -253,6 +253,7 @@ export default function HomeScreen() {
 }
 
 const styles = StyleSheet.create({
+  wideTile: { width: '100%' },
   target:{minHeight:44,minWidth:44},hover:{outlineColor:'#6685A2',outlineWidth:1,outlineStyle:'solid'},focus:{outlineColor:'#659818',outlineWidth:3,outlineStyle:'solid',outlineOffset:-3},
   cta:{minHeight:58,backgroundColor:palette.green,borderRadius:18,flexDirection:'row',gap:12,alignItems:'center',justifyContent:'center',marginTop:16},
   ctaText:{color:palette.ink,fontWeight:'800',fontSize:18},section:{fontSize:21,fontWeight:'700',color:palette.white,marginTop:24,marginBottom:12},

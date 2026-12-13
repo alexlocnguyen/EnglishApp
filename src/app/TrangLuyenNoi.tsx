@@ -1,15 +1,16 @@
 import ui from '../i18n/speaking.vi.json';
 import { SpeakingButton } from '../components/SpeakingButton';
+import { useReducedMotion } from '../hooks/useReducedMotion';
+import { uploadPracticeRecording } from '../services/learning-api';
 import { StatusBar } from 'expo-status-bar';
 import { router, useLocalSearchParams } from 'expo-router';
 import { AudioModule, setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus, useAudioStream, type AudioStreamBuffer } from 'expo-audio';
 import * as Speech from 'expo-speech';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Languages, Mic, Pause, PhoneOff, Play, Send, Sparkles, Volume2 } from 'lucide';
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
+import { Eye, EyeOff, Languages, Mic, PhoneOff, Play, Send, Sparkles } from 'lucide';
 import { MorphIcon } from 'morphicons/react-native';
 import {
   Linking,
-  AccessibilityInfo,
   ActivityIndicator,
   Animated,
   Image,
@@ -41,14 +42,59 @@ const COLORS = {
   red: '#B52D43',
 };
 
-type LiveTurnItem = LiveVoiceTurn & { id: string; status: 'done' | 'error'; displayText?: string; error?: string };
+type PlaybackTrace = { stopped: number; received: number; id: string };
+
+type LiveTurnItem = LiveVoiceTurn & { id: string; status: 'done' | 'error'; receivedAt?: number; displayText?: string; error?: string };
+
+const monotonicNow = () => performance.now();
 
 function createPracticeSessionId(): string {
   return `practice-${Date.now()}`;
 }
 
+function ActivityMarks({ reduced, wave = false }: { reduced: boolean; wave?: boolean }) {
+  const [phase] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    if (reduced) return;
+    const loop = Animated.loop(Animated.timing(phase, { toValue: 1, duration: wave ? 650 : 1000,
+      isInteraction: false, useNativeDriver: Platform.OS !== 'web' }));
+    loop.start();
+    return () => loop.stop();
+  }, [phase, reduced, wave]);
+  return <View accessible={false} style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+    {[0, 1, 2].map(i => {
+      const pulse = phase.interpolate({ inputRange: [0, (i + 1) / 4, 1], outputRange: [0.4, 1, 0.4] });
+      return <Animated.View key={i} style={{ width: 3, height: wave ? [9, 14, 10][i] : 3, borderRadius: 2,
+        backgroundColor: COLORS.purpleDark, opacity: reduced ? 1 : pulse,
+        transform: [{ scaleY: wave && !reduced ? pulse : 1 }] }} />;
+    })}
+  </View>;
+}
+
+function ReplyBubble({ reduced, created, maxWidth, children }: { reduced: boolean; created?: number; maxWidth?: number; children: React.ReactNode }) {
+  const [opacity] = useState(() => new Animated.Value(!reduced && created && monotonicNow() - created < 300 ? 0 : 1));
+  useEffect(() => {
+    if (reduced) { opacity.setValue(1); return; }
+    const fade = Animated.timing(opacity, { toValue: 1, duration: 150, isInteraction: false, useNativeDriver: Platform.OS !== 'web' });
+    fade.start();
+    return () => fade.stop();
+  }, [opacity, reduced]);
+  return <Animated.View style={[styles.aiMessage, maxWidth !== undefined && [styles.compactBubble, { maxWidth }], { opacity }]}>{children}</Animated.View>;
+}
+
+function SessionClock({ started }: { started: number }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [started]);
+  return <Text style={styles.timerText}>{ui.timer} · {String(Math.floor(seconds / 60)).padStart(2, '0')}:{String(seconds % 60).padStart(2, '0')}</Text>;
+}
+
 export default function SpeakingScreen() {
   const { width } = useWindowDimensions();
+  const compact = width <= 760;
+  const bubbleWidth = compact ? Math.min(420, (width - 24) * 0.88) : undefined;
   const params = useLocalSearchParams<{ topic?: string; prompt?: string; lessonId?: string }>();
   const topic = Array.isArray(params.topic) ? params.topic[0] : params.topic;
   const prompt = Array.isArray(params.prompt) ? params.prompt[0] : params.prompt;
@@ -64,7 +110,7 @@ export default function SpeakingScreen() {
   const turnsRef = useRef<LiveTurnItem[]>([]);
   const processingQueue = useRef<Promise<void>>(Promise.resolve());
   const submitSegment = useRef<(chunks: Uint8Array[], sampleRate: number, channels: number) => void>(() => undefined);
-  const playSuggestedSentenceRef = useRef<(text: string) => Promise<void>>(async () => undefined);
+  const playSuggestedSentenceRef = useRef<(text: string, key: string, trace?: PlaybackTrace) => Promise<void>>(async () => undefined);
   const webRecorder = useRef<MediaRecorder | null>(null);
   const webStream = useRef<MediaStream | null>(null);
   const webChunks = useRef<Blob[]>([]);
@@ -72,11 +118,11 @@ export default function SpeakingScreen() {
   const mounted = useRef(true);
   const micStartInProgress = useRef(false);
   const [micPulse] = useState(() => new Animated.Value(0));
-  const [reduceMotion, setReduceMotion] = useState(true);
+  const reduceMotion = useReducedMotion();
   const [listening, setListening] = useState(false);
   const [hasListened, setHasListened] = useState(false);
   const list = useRef<FlatList<LiveTurnItem>>(null);
-  const input = useRef<TextInput>(null);
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
   const scrollPending = useRef(false);
   const [selection, setSelection] = useState<{ start: number; end: number }>();
   const [translationAttempt, retryTranslation] = useState(0);
@@ -91,20 +137,36 @@ export default function SpeakingScreen() {
   const webSpeechObjectUrl = useRef<string | null>(null);
   const speechPlayer = useAudioPlayer(null);
   const speechStatus = useAudioPlayerStatus(speechPlayer);
+  const playBusy = useRef(false);
+  const playRequestId = useRef(0);
+  const deviceSpeechBusy = useRef(false);
+  const playTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [playLoading, setPlayLoading] = useState(false);
+  const [playKey, setPlayKey] = useState('');
+  const [playFailed, setPlayFailed] = useState(false);
+  const [pendingVoice, setPendingVoice] = useState(0);
   const [finishing, setFinishing] = useState(false);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [sessionStarted] = useState(Date.now);
+  const playbackTrace = useRef<PlaybackTrace | null>(null);
+  const webSpeechText = useRef('');
+  const [failedWebUri, setFailedWebUri] = useState('');
+  const retryWebUri = useRef('');
+  const [failedText, setFailedText] = useState('');
+  const retrying = useRef(false);
+
+  const recordPlayback = useCallback(() => {
+    const trace = playbackTrace.current;
+    if (!trace) return;
+    playbackTrace.current = null;
+    const now = monotonicNow();
+    console.info('[voice-latency]', { turn: trace.id, replyToAudioMs: Math.round(now - trace.received), stopToAudioMs: Math.round(now - trace.stopped) });
+  }, []);
   const [translationOn, setTranslationOn] = useState(true);
   const [tipsVisible, setTipsVisible] = useState(true);
   const [translationResult, setTranslationResult] = useState<{ phrase: string; text: string; error: string }>({ phrase: '', text: '', error: '' });
   const [endConfirmationVisible, setEndConfirmationVisible] = useState(false);
   const [messageDraft, setMessageDraft] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
-
-  useEffect(() => {
-    void AccessibilityInfo.isReduceMotionEnabled().then(setReduceMotion);
-    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion);
-    return () => subscription.remove();
-  }, []);
 
   useEffect(() => {
     if (!listening || reduceMotion) {
@@ -158,7 +220,7 @@ export default function SpeakingScreen() {
       utteranceSilenceMs.current += durationMs;
     }
 
-    if (utteranceSilenceMs.current >= 850 || utteranceSpeechMs.current >= 20000) {
+    if (utteranceSilenceMs.current >= 700 || utteranceSpeechMs.current >= 20000) {
       const chunks = utteranceChunks.current;
       const speechMs = utteranceSpeechMs.current;
       const sampleRate = utteranceSampleRate.current;
@@ -177,10 +239,6 @@ export default function SpeakingScreen() {
     onBuffer: handleAudioBuffer,
   });
 
-  useEffect(() => {
-    const timer = setInterval(() => setElapsedSeconds((elapsed) => elapsed + 1), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   useEffect(() => {
     let active = true;
@@ -294,49 +352,66 @@ export default function SpeakingScreen() {
     });
   }
 
-  async function submitWebRecording() {
-    const uri = await finishWebRecording();
+  async function submitWebRecording(previousUri?: string) {
+    const stopped = monotonicNow();
     setListening(false);
+    const uri = previousUri ?? await finishWebRecording();
     if (!uri) {
       setSpeechError(ui.noAudio);
       return;
     }
-    setSpeechError(ui.processing);
+    scrollPending.current = true;
+    setPendingVoice(n => n + 1);
+    setSpeechError('');
     try {
       const result = await processWebAudioTurn(uri, topic ?? ui.freeTopic);
       if (!result.transcript) {
+        URL.revokeObjectURL(uri);
+        if (retryWebUri.current === uri) { retryWebUri.current = ''; setFailedWebUri(''); }
         setSpeechError(ui.unclear);
         return;
       }
-      const item: LiveTurnItem = { id: String(++turnId.current), ...result, displayText: result.transcript, status: 'done' };
+      const item: LiveTurnItem = { id: String(++turnId.current), ...result, displayText: result.transcript, status: 'done', receivedAt: monotonicNow() };
       turnsRef.current = [...turnsRef.current, item];
       scrollPending.current = true;
       setLiveTurns(turnsRef.current);
       setSpeechError(ui.replyReady);
-      if (result.reply) void playSuggestedSentence(result.reply);
+      if (result.reply) {
+        const received = monotonicNow();
+        console.info('[voice-latency]', { turn: item.id, stopToTranscriptAndReplyMs: Math.round(received - stopped) });
+        void playSuggestedSentence(result.reply, item.id, { id: item.id, stopped, received });
+      }
+      URL.revokeObjectURL(uri);
+      if (retryWebUri.current === uri) { retryWebUri.current = ''; setFailedWebUri(''); }
     } catch (error) {
+      if (retryWebUri.current && retryWebUri.current !== uri) URL.revokeObjectURL(retryWebUri.current);
+      retryWebUri.current = uri;
+      setFailedWebUri(uri);
       setSpeechError(error instanceof Error ? error.message : ui.voiceError);
     } finally {
-      URL.revokeObjectURL(uri);
-      webAudioUri.current = null;
+      if (webAudioUri.current === uri) webAudioUri.current = null;
+      setPendingVoice(n => n - 1);
     }
   }
 
   async function sendTextMessage(text = messageDraft) {
     const message = text.trim();
     if (!message || sendingMessage) return;
+    setFailedText('');
     setSendingMessage(true);
+    scrollPending.current = true;
     setMessageDraft('');
     setSpeechError(ui.typing);
     try {
       const result = await processTextVoiceTurn(message, topic ?? ui.freeTopic);
-      const item: LiveTurnItem = { id: String(++turnId.current), ...result, displayText: message, status: 'done' };
+      const item: LiveTurnItem = { id: String(++turnId.current), ...result, displayText: message, status: 'done', receivedAt: monotonicNow() };
       turnsRef.current = [...turnsRef.current, item];
       scrollPending.current = true;
       setLiveTurns(turnsRef.current);
       setSpeechError(ui.textReady);
-      if (result.reply) void playSuggestedSentence(result.reply);
+      if (result.reply) void playSuggestedSentence(result.reply, item.id);
     } catch (error) {
+      setFailedText(message);
       setMessageDraft(message);
       setSpeechError(error instanceof Error ? error.message : ui.textError);
     } finally {
@@ -344,31 +419,48 @@ export default function SpeakingScreen() {
     }
   }
 
-  const processVoiceSegment = useCallback((chunks: Uint8Array[], sampleRate: number, channels: number) => {
-    if (Platform.OS === 'web' || chunks.length === 0) return;
-    const id = String(++turnId.current);
+  const inFlightTurns = useRef(new Set<string>());
+  const sendNativeTurn = useCallback((id: string, encode: () => string) => {
+    if (inFlightTurns.current.has(id)) return;
+    inFlightTurns.current.add(id);
+    scrollPending.current = true;
+    setPendingVoice(n => n + 1);
+    const stopped = monotonicNow();
     processingQueue.current = processingQueue.current
-      .then(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
       .then(async () => {
         if (!mounted.current) return;
         try {
-          const audioBase64 = pcmChunksToWavBase64(chunks, sampleRate, channels);
+          const audioBase64 = encode();
           audioSegments.current[id] = audioBase64;
           const result = await processLiveVoiceTurn(audioBase64, topic ?? ui.freeTopic);
           if (!mounted.current) return;
           if (!result.transcript) return;
-          turnsRef.current = [...turnsRef.current, { id, ...result, status: 'done' }];
+          const completed: LiveTurnItem = { id, ...result, status: 'done', receivedAt: monotonicNow() };
+          turnsRef.current = turnsRef.current.some(turn => turn.id === id)
+            ? turnsRef.current.map(turn => turn.id === id ? completed : turn)
+            : [...turnsRef.current, completed];
           scrollPending.current = true;
           setLiveTurns(turnsRef.current);
-          if (result.reply) void playSuggestedSentenceRef.current(result.reply);
+          const received = monotonicNow();
+          console.info('[voice-latency]', { turn: id, stopToTranscriptAndReplyMs: Math.round(received - stopped) });
+          if (result.reply) {
+            void playSuggestedSentenceRef.current(result.reply, id, { stopped, received, id });
+          }
         } catch (error) {
           if (!mounted.current) return;
-          turnsRef.current = [...turnsRef.current, { id, status: 'error', transcript: '', translation: '', reply: '', suggestions: [], feedback: '', error: error instanceof Error ? error.message : ui.turnError }];
+          turnsRef.current = [...turnsRef.current.filter(turn => turn.id !== id), { id, status: 'error', transcript: '', translation: '', reply: '', suggestions: [], feedback: '', error: error instanceof Error ? error.message : ui.turnError }];
           scrollPending.current = true;
           setLiveTurns(turnsRef.current);
+        } finally {
+          inFlightTurns.current.delete(id);
+          if (mounted.current) setPendingVoice(n => n - 1);
         }
       });
   }, [topic]);
+  const processVoiceSegment = useCallback((chunks: Uint8Array[], sampleRate: number, channels: number) => {
+    if (Platform.OS === 'web' || !chunks.length) return;
+    sendNativeTurn(String(++turnId.current), () => pcmChunksToWavBase64(chunks, sampleRate, channels));
+  }, [sendNativeTurn]);
   useEffect(() => {
     submitSegment.current = processVoiceSegment;
   }, [processVoiceSegment]);
@@ -386,6 +478,7 @@ export default function SpeakingScreen() {
     preRollChunks.current = [];
     if (speechMs >= 350) submitSegment.current(chunks, sampleRate, channels);
   }
+
 
   const conversationContext = `${topic ?? ''} ${prompt ?? ''}`.toLowerCase();
   const phrase = /interview|position|phỏng vấn/.test(conversationContext)
@@ -498,10 +591,9 @@ export default function SpeakingScreen() {
 
   useEffect(() => {
     mounted.current = true;
-    const startup = setTimeout(() => { void startListening(); }, 0);
     return () => {
-      clearTimeout(startup);
       mounted.current = false;
+      if (retryWebUri.current) URL.revokeObjectURL(retryWebUri.current);
       const activeRecorder = webRecorder.current;
       if (activeRecorder && activeRecorder.state !== 'inactive') activeRecorder.stop();
       webStream.current?.getTracks().forEach((track) => track.stop());
@@ -510,13 +602,14 @@ export default function SpeakingScreen() {
       if (webSpeechObjectUrl.current) URL.revokeObjectURL(webSpeechObjectUrl.current);
       webSpeechObjectUrl.current = null;
     };
-  }, [liveAudioStream, startListening]);
+  }, [liveAudioStream]);
 
   function endSession() {
     setEndConfirmationVisible(true);
   }
 
   async function confirmEndSession() {
+    const elapsedSeconds = Math.floor((Date.now() - sessionStarted) / 1000);
     setEndConfirmationVisible(false);
     setFinishing(true);
     try {
@@ -559,6 +652,7 @@ export default function SpeakingScreen() {
             ...(audioSegments.current[id] ? { audioBase64: audioSegments.current[id] } : {}),
           })),
       });
+      if (audioUri) await uploadPracticeRecording(sessionId, audioUri);
       router.replace({
         pathname: '/TrangPhanHoi',
         params: {
@@ -581,6 +675,7 @@ export default function SpeakingScreen() {
     const uri = getAiSpeechUrl(text);
     if (Platform.OS !== 'web') return { uri, headers: await getApiAuthHeaders() };
 
+    if (webSpeechText.current === text && webSpeechObjectUrl.current) return { uri: webSpeechObjectUrl.current };
     const response = await requestApiResponse(getAiSpeechPath(text), {}, {
       networkMessage: ui.voiceNetwork,
       httpErrorMessage: ui.serverError,
@@ -595,13 +690,32 @@ export default function SpeakingScreen() {
 
     const objectUrl = URL.createObjectURL(audioBlob);
     if (webSpeechObjectUrl.current) URL.revokeObjectURL(webSpeechObjectUrl.current);
+    webSpeechText.current = text;
     webSpeechObjectUrl.current = objectUrl;
     return { uri: objectUrl };
   }
 
-  async function playAiSpeech(text: string) {
+  async function playAiSpeech(text: string, trace?: PlaybackTrace) {
+    if (playBusy.current) return;
+    playbackTrace.current = trace ?? null;
+    speechPlayer.pause();
+    void Speech.stop();
+    deviceSpeechBusy.current = false;
+    setSystemSpeaking(false);
+    const requestId = ++playRequestId.current;
+    playBusy.current = true;
+    setPlayLoading(true);
+    if (playTimeout.current) clearTimeout(playTimeout.current);
+    playTimeout.current = setTimeout(() => {
+      if (playRequestId.current !== requestId) return;
+      playRequestId.current += 1;
+      playBusy.current = false;
+      setPlayLoading(false);
+      speakWithDeviceVoice(text, ui.voiceSlow);
+    }, 12_000);
     try {
       const source = await getSpeechAudioSource(text);
+      if (playRequestId.current !== requestId) return;
       const uri = source.uri;
       pendingSpeechFallback.current = text;
       if (speechAudioUri !== uri) {
@@ -612,54 +726,94 @@ export default function SpeakingScreen() {
       }
       speechPlayer.play();
     } catch (error) {
+      if (playRequestId.current !== requestId) return;
+      if (playTimeout.current) clearTimeout(playTimeout.current);
+      playBusy.current = false;
+      setPlayLoading(false);
       speakWithDeviceVoice(text, error instanceof Error ? error.message + ' ' + ui.deviceVoice : ui.deviceVoice);
     }
   }
 
-  async function playSample() {
-    if (speechStatus.playing || systemSpeaking) {
-      pendingSpeechFallback.current = null;
-      speechPlayer.pause();
-      void Speech.stop();
-      setSystemSpeaking(false);
-      return;
-    }
-    if (speechVoice === 'device') {
-      speakWithDeviceVoice(phrase, ui.systemVoice);
-      return;
-    }
-    await playAiSpeech(phrase);
+  function stopPlayback() {
+    playRequestId.current += 1;
+    if (playTimeout.current) clearTimeout(playTimeout.current);
+    playBusy.current = false;
+    deviceSpeechBusy.current = false;
+    setPlayLoading(false);
+    pendingSpeechFallback.current = null;
+    speechPlayer.pause();
+    void Speech.stop();
+    setSystemSpeaking(false);
   }
 
-  async function playSuggestedSentence(text: string) {
+  async function playSuggestedSentence(text: string, key: string, trace?: PlaybackTrace) {
+    if (playBusy.current || deviceSpeechBusy.current) return;
+    setPlayKey(key);
+    setPlayFailed(false);
     if (speechVoice === 'device') {
+      playbackTrace.current = trace ?? null;
       speakWithDeviceVoice(text, ui.systemVoice);
       return;
     }
-    await playAiSpeech(text);
+    await playAiSpeech(text, trace);
   }
   useEffect(() => {
     playSuggestedSentenceRef.current = playSuggestedSentence;
   });
 
-  function speakWithDeviceVoice(text: string, status: string) {
+  const speakWithDeviceVoice = useCallback((text: string, status: string) => {
+    if (deviceSpeechBusy.current) return;
+    deviceSpeechBusy.current = true;
     pendingSpeechFallback.current = null;
     setSpeechError(status);
-    Speech.speak(text, {
+    const request = ++playRequestId.current;
+    setPlayLoading(true);
+    const finish = () => {
+      if (playRequestId.current !== request) return;
+      if (playTimeout.current) clearTimeout(playTimeout.current);
+      deviceSpeechBusy.current = false;
+      setPlayLoading(false);
+      setSystemSpeaking(false);
+    };
+    const fail = () => {
+      if (playRequestId.current !== request) return;
+      finish();
+      playRequestId.current++;
+      setPlayFailed(true);
+      setSpeechError(ui.unsupportedSpeech);
+    };
+    playTimeout.current = setTimeout(() => {
+      if (playRequestId.current !== request) return;
+      fail();
+      void Speech.stop();
+    }, 12000);
+    try {
+      Speech.speak(text, {
       language: 'en-US',
       rate: 0.86,
-      onStart: () => setSystemSpeaking(true),
-      onDone: () => setSystemSpeaking(false),
-      onStopped: () => setSystemSpeaking(false),
-      onError: () => {
-        setSystemSpeaking(false);
-        setSpeechError(ui.unsupportedSpeech);
+      onStart: () => {
+        if (playRequestId.current !== request) return;
+        if (playTimeout.current) clearTimeout(playTimeout.current);
+        recordPlayback();
+        setPlayLoading(false);
+        setSystemSpeaking(true);
       },
-    });
-  }
+      onDone: finish,
+      onStopped: finish,
+      onError: fail,
+      });
+    } catch { fail(); }
+  }, [recordPlayback]);
 
   useEffect(() => {
+    if (deviceSpeechBusy.current) return;
+    if (speechStatus.playing || speechStatus.error) {
+      playBusy.current = false;
+      if (speechStatus.playing) queueMicrotask(() => setPlayLoading(false));
+      if (playTimeout.current) clearTimeout(playTimeout.current);
+    }
     if (speechStatus.playing) {
+      recordPlayback();
       pendingSpeechFallback.current = null;
       return;
     }
@@ -668,7 +822,13 @@ export default function SpeakingScreen() {
       pendingSpeechFallback.current,
       ui.fallback,
     );
-  }, [speechStatus.error, speechStatus.playing]);
+  }, [speechStatus.error, speechStatus.playing, recordPlayback, speakWithDeviceVoice]);
+
+  useEffect(() => () => {
+    playRequestId.current++;
+    if (playTimeout.current) clearTimeout(playTimeout.current);
+    if (deviceSpeechBusy.current) void Speech.stop();
+  }, []);
 
   const starterReplies = /interview|position|phỏng vấn/.test(conversationContext)
     ? ui.replies.interview
@@ -689,21 +849,33 @@ export default function SpeakingScreen() {
   const notice = [ui.starting, ui.recording, ui.autoDetect, ui.paused, ui.typing, ui.replyReady, ui.textReady, ui.systemVoice].includes(speechError) ? '' : speechError;
   const answered = liveTurns.some(turn => turn.status === 'done' && !!turn.transcript);
   const micLabel = listening ? ui.pause : hasListened ? ui.resume : ui.listen;
-  const readLabel = speechStatus.playing || systemSpeaking ? ui.stop : ui.play;
+  function playbackButton(key: string, text: string) {
+    const selected = playKey === key;
+    const loading = selected && playLoading;
+    const playing = selected && !loading && (speechStatus.playing || systemSpeaking);
+    const label = loading ? ui.loading : playing ? ui.stop : selected && playFailed ? ui.retry : ui.play;
+    return <SpeakingButton label={label} disabled={playLoading || (systemSpeaking && !selected)}
+      accessibilityState={{ busy: loading }} style={[styles.messageAction, { minWidth: 88 }]}
+      onPress={() => playing ? stopPlayback() : void playSuggestedSentence(text, key)}>
+      {loading && !reduceMotion ? <ActivityIndicator size="small" color={COLORS.purpleDark} /> :
+        playing ? <ActivityMarks reduced={reduceMotion} wave /> : <MorphIcon icon={Play} size={16} color={COLORS.purpleDark} />}
+      <Text style={styles.messageActionText}>{label}</Text>
+    </SpeakingButton>;
+  }
   const translationLabel = translationOn ? ui.hideTranslation : ui.showTranslation;
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
-      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={[styles.keyboardFrame, width < 600 && styles.mobileFrame]}>
-        <View style={[styles.page, !liveTurns.length && styles.introPage]}>
-          <View style={styles.header}>
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.keyboardFrame}>
+        <View style={[styles.page, !compact && styles.desktopPage, !compact && !liveTurns.length && styles.introPage]}>
+          <View style={[styles.header, compact && styles.compactHeader]}>
             <SpeakingButton label={ui.back} onPress={() => router.back()} style={styles.backButton}><Text style={styles.backArrow}>‹</Text></SpeakingButton>
-            <Image accessible={false} source={require('@/assets/images/elevate-mascot.png')} style={styles.brandAvatar} />
+            {width >= 360 && <Image accessible={false} source={require('@/assets/images/elevate-mascot.png')} style={styles.brandAvatar} />}
             <View style={styles.headerCopy}>
               <Text style={styles.brand}>{ui.brand}</Text>
               <Text numberOfLines={1} style={styles.topic}>{topic || ui.topic}</Text>
-              <Text style={styles.timerText}>{ui.timer} · {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:{String(elapsedSeconds % 60).padStart(2, '0')}</Text>
+              <SessionClock started={sessionStarted} />
             </View>
             <View style={styles.headerActions}>
               <SpeakingButton tooltip label={tipsVisible ? ui.hideTips : ui.showTips} accessibilityState={{ selected: tipsVisible }} onPress={() => setTipsVisible(value => !value)} style={styles.headerIconButton}>
@@ -712,8 +884,10 @@ export default function SpeakingScreen() {
               <SpeakingButton tooltip label={translationLabel} accessibilityState={{ selected: translationOn }} onPress={toggleTranslation} style={styles.headerIconButton}>
                 <MorphIcon icon={Languages} size={18} color={COLORS.white} />
               </SpeakingButton>
-              <SpeakingButton tooltip label={ui.end} onPress={endSession} style={styles.endButton}>
-                <MorphIcon icon={PhoneOff} size={18} color="#FFD3D9" />
+              <SpeakingButton tooltip label={ui.end} onPress={endSession}>
+                <View style={[styles.buttonFace, styles.endButton, compact && styles.compactFace]}>
+                  <MorphIcon icon={PhoneOff} size={compact ? 16 : 18} color="#FFD3D9" />
+                </View>
               </SpeakingButton>
             </View>
           </View>
@@ -724,8 +898,8 @@ export default function SpeakingScreen() {
               list.current?.scrollToEnd({ animated: !reduceMotion });
             }
           }} data={liveTurns} keyExtractor={turn => turn.id} initialNumToRender={6} windowSize={5}
-            contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} style={[styles.chatScroll, !liveTurns.length && styles.introScroll]}
-            ListHeaderComponent={<View style={{ gap: 14 }}>
+            contentContainerStyle={[styles.content, compact && styles.compactContent]} showsVerticalScrollIndicator={false} style={[styles.chatScroll, !compact && !liveTurns.length && styles.introScroll]}
+            ListHeaderComponent={<View style={{ gap: compact ? 9 : 14 }}>
             <View style={styles.missionCard}>
               <View style={styles.missionIcon}>
                 <MorphIcon icon={Sparkles} size={21} color={COLORS.text} strokeWidth={2} spring="snappy" />
@@ -737,21 +911,18 @@ export default function SpeakingScreen() {
               <Text accessibilityLabel={ui.goal + ' ' + ui.goals[Number(answered)]} style={styles.goal}>{ui.goals[Number(answered)]}</Text>
             </View>
 
-            <View style={styles.aiMessage}>
-              <Text style={styles.messageName}>{ui.ai}</Text>
-              <Text style={styles.englishText}>{phrase}</Text>
-              {translationOn && <View accessibilityLiveRegion="polite" style={styles.translationSlot}>
-                {translation ? <Text style={styles.vietnameseText}>{translation}</Text> : translationError ?
+            <View style={[styles.aiMessage, compact && [styles.compactBubble, { maxWidth: bubbleWidth }]]}>
+              <Text style={[styles.messageName, compact && styles.compactName]}>{ui.ai}</Text>
+              <Text style={[styles.englishText, compact && styles.compactEnglish]}>{phrase}</Text>
+              {translationOn && <View accessibilityLiveRegion="polite" style={[styles.translationSlot, compact && styles.compactTranslationSlot]}>
+                {translation ? <Text style={[styles.vietnameseText, compact && styles.compactTranslation]}>{translation}</Text> : translationError ?
                   <><Text style={styles.vietnameseText}>{translationError}</Text><SpeakingButton label={ui.retry} onPress={() => {
                     setTranslationResult({ phrase: '', text: '', error: '' }); retryTranslation(value => value + 1);
                   }}><Text style={styles.messageActionText}>{ui.retry}</Text></SpeakingButton></> :
                   <>{!reduceMotion && <ActivityIndicator size="small" color={COLORS.purpleDark} />}<Text style={styles.vietnameseText}>{ui.loadingTranslation}…</Text></>}
               </View>}
-              <View style={styles.messageActions}>
-                <SpeakingButton label={readLabel} onPress={() => void playSample()} style={styles.messageAction}>
-                  {<MorphIcon icon={speechStatus.playing || systemSpeaking ? Pause : Play} size={16} color={COLORS.purpleDark} strokeWidth={2} spring="snappy" />}
-                  <Text style={styles.messageActionText}>{readLabel}</Text>
-                </SpeakingButton>
+              <View style={[styles.messageActions, compact && styles.compactActions]}>
+                {playbackButton('opening', phrase)}
                 <SpeakingButton label={translationLabel} onPress={toggleTranslation} style={styles.messageAction}>
                   <MorphIcon icon={Languages} size={16} color={COLORS.purpleDark} strokeWidth={2} spring="snappy" />
                   <Text style={styles.messageActionText}>{translationLabel}</Text>
@@ -763,7 +934,7 @@ export default function SpeakingScreen() {
             renderItem={({ item: turn }) => (
               <View key={turn.id} style={styles.turnGroup}>
                 {turn.displayText || turn.transcript ? (
-                  <View style={styles.userMessage}>
+                  <View style={[styles.userMessage, compact && [styles.compactBubble, { maxWidth: bubbleWidth }]]}>
                     <Text style={styles.messageNameUser}>{ui.you}</Text>
                     <Text style={styles.userMessageText}>{turn.displayText || turn.transcript}</Text>
                     {tipsVisible && turn.displayText && turn.displayText !== turn.transcript ? <Text style={styles.userEnglishVersion}>{ui.english} · {turn.transcript}</Text> : null}
@@ -771,24 +942,30 @@ export default function SpeakingScreen() {
                   </View>
                 ) : null}
                 {turn.reply ? (
-                  <View style={styles.aiMessage}>
-                    <Text style={styles.messageName}>{ui.ai}</Text>
-                    <Text style={styles.englishText}>{turn.reply}</Text>
+                  <ReplyBubble created={turn.receivedAt} reduced={reduceMotion} maxWidth={bubbleWidth}>
+                    <Text style={[styles.messageName, compact && styles.compactName]}>{ui.ai}</Text>
+                    <Text style={[styles.englishText, compact && styles.compactEnglish]}>{turn.reply}</Text>
                     {tipsVisible && turn.feedback ? <Text style={styles.feedbackText}>{ui.feedback} · {turn.feedback}</Text> : null}
-                    <View style={styles.messageActions}>
-                      <SpeakingButton label={ui.play} onPress={() => void playSuggestedSentence(turn.reply)} style={styles.messageAction}>
-                        {<MorphIcon icon={Volume2} size={16} color={COLORS.purpleDark} strokeWidth={2} spring="snappy" />}
-                        <Text style={styles.messageActionText}>{ui.play}</Text>
-                      </SpeakingButton>
+                    <View style={[styles.messageActions, compact && styles.compactActions]}>
+                      {playbackButton(turn.id, turn.reply)}
 
                     </View>
-                  </View>
-                ) : turn.error ? <View><Text style={styles.errorMessage}>{turn.error}</Text></View> : null}
+                  </ReplyBubble>
+                ) : turn.error ? <View><Text style={styles.errorMessage}>{turn.error}</Text><SpeakingButton label={ui.retrySend} onPress={() => sendNativeTurn(turn.id, () => audioSegments.current[turn.id])}><Text style={styles.permissionSettingsText}>{ui.retrySend}</Text></SpeakingButton></View> : null}
               </View>
             )}
             ListFooterComponent={<View>
             {!!notice && <Text accessibilityLiveRegion="polite" style={styles.errorMessage}>{notice}</Text>}
-            {sendingMessage ? <Text style={styles.thinkingMessage}>{ui.thinking}</Text> : null}
+            {(failedWebUri || failedText) && !sendingMessage ? <SpeakingButton label={ui.retrySend} onPress={async () => {
+                if (retrying.current) return;
+                retrying.current = true;
+                try { if (failedWebUri) await submitWebRecording(failedWebUri); else await sendTextMessage(failedText); }
+                finally { retrying.current = false; }
+              }}><Text style={styles.permissionSettingsText}>{ui.retrySend}</Text></SpeakingButton> : null}
+            {(sendingMessage || pendingVoice > 0) && <View style={styles.waitingBubble} accessibilityLiveRegion="polite">
+              <ActivityMarks reduced={reduceMotion} />
+              <Text style={styles.thinkingMessage}>{pendingVoice > 0 ? 'Đang chép lời…' : ui.thinking}</Text>
+            </View>}
             {micPermissionDenied && Platform.OS !== 'web' ? (
               <SpeakingButton label={ui.permission} onPress={() => void Linking.openSettings()} style={styles.permissionSettingsButton}>
                 <Text style={styles.permissionSettingsText}>{ui.permission}</Text>
@@ -817,18 +994,24 @@ export default function SpeakingScreen() {
                 onChangeText={setMessageDraft} onSubmitEditing={() => void sendTextMessage()}
                 placeholder={ui.placeholder} placeholderTextColor="#586481" returnKeyType="send"
                 style={styles.messageInput} value={messageDraft} />
-              {!!messageDraft.trim() && <SpeakingButton label={ui.send} disabled={sendingMessage} onPress={() => void sendTextMessage()} style={styles.sendButton}>
-                <MorphIcon icon={Send} size={19} color={COLORS.white} />
+              {!!messageDraft.trim() && <SpeakingButton label={ui.send} disabled={sendingMessage} onPress={() => void sendTextMessage()}>
+                <View style={[styles.buttonFace, styles.sendButton, compact && styles.compactFace]}>
+                  <MorphIcon icon={Send} size={compact ? 16 : 19} color={COLORS.white} />
+                </View>
               </SpeakingButton>}
               <View style={styles.micContainer}>
-                {listening && !reduceMotion && <Animated.View pointerEvents="none" style={[styles.micPulse, { opacity: micPulse.interpolate({ inputRange: [0, 1], outputRange: [0.5, 0] }), transform: [{ scale: micPulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.25] }) }] }]} />}
-                <SpeakingButton label={micLabel} accessibilityState={{ busy: micStarting, selected: listening }} disabled={micStarting || sendingMessage}
-                  onPress={() => void toggleListening()} style={[styles.micButton, listening ? styles.micButtonActive : hasListened && styles.micButtonPaused]}>
-                  {micStarting ? <ActivityIndicator size="small" color={COLORS.text} /> : <MorphIcon icon={listening || !hasListened ? Mic : Play} size={20} color={listening ? COLORS.white : COLORS.text} />}
+                {listening && !reduceMotion && <Animated.View pointerEvents="none" style={[styles.micPulse, compact && styles.compactPulse, { opacity: micPulse.interpolate({ inputRange: [0, 1], outputRange: [0.5, 0] }), transform: [{ scale: micPulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.25] }) }] }]} />}
+                <SpeakingButton label={micLabel} accessibilityState={{ busy: micStarting, selected: listening }} disabled={micStarting || sendingMessage || (Platform.OS === 'web' && pendingVoice > 0)}
+                  onPress={() => void toggleListening()}>
+                  <View style={[styles.buttonFace, styles.micButton, compact && styles.compactPulse, listening ? styles.micButtonActive : hasListened && styles.micButtonPaused]}>
+                    {micStarting && !reduceMotion ? <ActivityIndicator size="small" color={COLORS.text} /> : <MorphIcon icon={listening || !hasListened ? Mic : Play} size={compact ? 17 : 20} color={listening ? COLORS.white : COLORS.text} />}
+                  </View>
                 </SpeakingButton>
               </View>
             </View>
-            {listening && <Text accessibilityLiveRegion="polite" style={styles.micHint}>●　{ui.listening}</Text>}
+            <Text accessibilityLiveRegion="polite" style={styles.micHint}>
+              {listening ? '●　' + ui.listening : micStarting ? ui.starting : pendingVoice ? 'Đang chép lời…' : 'Chạm micro để nói'}
+            </Text>
           </View>
         </View>
 
@@ -864,10 +1047,18 @@ const styles = StyleSheet.create({
   goal: { fontSize: 13, fontWeight: '700', color: '#D3F398', backgroundColor: '#314563', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12 },
   safeArea: { backgroundColor: COLORS.background, flex: 1 },
   keyboardFrame: { flex: 1, justifyContent: 'center' },
-  mobileFrame: { justifyContent: 'flex-start' },
+  compactHeader: { paddingVertical: 4 },
+  compactContent: { paddingHorizontal: 12, gap: 9 },
+  compactBubble: { width: 'auto', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 14 },
+  compactEnglish: { fontSize: 16, lineHeight: 22 },
+  compactTranslation: { fontSize: 14, lineHeight: 20 },
+  compactTranslationSlot: { minHeight: 0, gap: 4 },
+  compactName: { marginBottom: 4 },
+  compactActions: { marginTop: 5, gap: 4 },
   introPage: { flexBasis: 'auto', flexGrow: 0, flexShrink: 1, maxHeight: '100%' },
   introScroll: { flexBasis: 'auto', flexGrow: 0, flexShrink: 1 },
-  page: { alignSelf: 'center', backgroundColor: COLORS.background, flex: 1, maxWidth: 760, maxHeight: 800, width: '100%' },
+  page: { alignSelf: 'center', backgroundColor: COLORS.background, flex: 1, maxWidth: 760, width: '100%' },
+  desktopPage: { maxHeight: 800 },
   header: { alignItems: 'center', flexDirection: 'row', gap: 4, paddingHorizontal: 6, paddingVertical: 8, zIndex: 3 },
   backButton: { width: 44, height: 44 },
   backArrow: { color: COLORS.white, fontFamily: 'serif', fontSize: 36, lineHeight: 40 },
@@ -891,6 +1082,7 @@ const styles = StyleSheet.create({
   vietnameseText: { color: '#515E72', fontSize: 15, lineHeight: 21, flexShrink: 1 },
   messageActions: { borderTopWidth: 1, borderTopColor: '#DFE5EA', flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginTop: 8 },
   messageAction: { flexDirection: 'row', gap: 6, paddingHorizontal: 5 },
+  waitingBubble: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderRadius: 12, paddingLeft: 12 },
   messageActionText: { color: COLORS.purpleDark, fontSize: 14, fontWeight: '700' },
   turnGroup: { alignItems: 'stretch', gap: 10, width: '100%' },
   userMessage: { alignSelf: 'flex-end', backgroundColor: '#A8D65A', borderRadius: 12, maxWidth: '92%', padding: 13, width: '90%' },
@@ -912,6 +1104,9 @@ const styles = StyleSheet.create({
   composerRow: { alignItems: 'center', backgroundColor: COLORS.white, borderRadius: 18, flexDirection: 'row', gap: 4, paddingHorizontal: 5, minHeight: 54 },
   messageInput: { color: COLORS.text, flex: 1, minWidth: 0, fontSize: 15, maxHeight: 68, minHeight: 44, padding: 10 },
   sendButton: { backgroundColor: '#233960', borderRadius: 14 },
+  buttonFace: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 10 },
+  compactFace: { width: 32, height: 32, borderRadius: 10 },
+  compactPulse: { width: 34, height: 34, borderRadius: 17 },
   micHint: { color: '#F9DCE1', fontSize: 12, paddingHorizontal: 3 },
   micContainer: { width: 46, height: 46, justifyContent: 'center', alignItems: 'center' },
   micPulse: { backgroundColor: COLORS.red, borderRadius: 25, height: 46, position: 'absolute', width: 46 },

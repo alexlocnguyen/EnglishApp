@@ -6,7 +6,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 const COLORS = { background: '#111A3E', white: '#F8FAFF', muted: '#B8C2DF', surface: '#1A2753' };
 
-export function PageFrame({ title, subtitle, children, scroll = true }: {
+export function PageFrame({ title, subtitle, children, scroll = true, maxWidth = 480 }: {
+  maxWidth?: number;
   title: string;
   subtitle?: string;
   children: ReactNode;
@@ -19,7 +20,7 @@ export function PageFrame({ title, subtitle, children, scroll = true }: {
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
-      <View style={styles.page}>
+      <View style={[styles.page, { maxWidth }]}>
         <View style={styles.header}>
           <Pressable accessibilityRole="button" accessibilityLabel="Quay lại" onPress={() => router.back()} style={({ pressed }) => [styles.back, pressed && styles.backPressed]}>
             <Text style={styles.backText}>‹</Text>

@@ -1,3 +1,5 @@
+import { enqueue, pendingOperation } from './learning-outbox';
+import { persistRecording } from './pending-session-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
@@ -5,6 +7,7 @@ import { ApiServiceError } from './api-errors';
 import { getCurrentAuthUserId, requestLearningApi } from './bff-auth';
 
 const REMINDER_KEY = 'elevate.reminder.settings.v1';
+const reminderKey = (userId: string | null) => REMINDER_KEY + '/' + (userId ? 'user/' + encodeURIComponent(userId) : 'guest');
 const REMINDER_TAG = 'elevate-daily-practice';
 
 export type Lesson = { lesson_id: number; topic_id: number; lesson_title: string; content: string; objectives: string; sort_order: number };
@@ -66,19 +69,52 @@ export async function createCatalogVocabulary(input: { lesson_id: number; word: 
   await requestLearningApi('/admin/vocabulary', { method: 'POST', body: JSON.stringify(input) });
 }
 
-export type SavedVocabulary = { user_vocabulary_id: number; vocabulary_id: number; word: string; definition: string; example: string; status: 'learning' | 'known' };
+export type SavedVocabulary = { user_vocabulary_id: number; vocabulary_id: number; word: string; definition: string; example: string; status: 'learning' | 'known'; lesson_id?: number | null };
+function savedVocabularyKey(userId: string | null): string {
+  return `elevate.saved-vocabulary.v1.${userId ? encodeURIComponent(userId) : 'guest'}`;
+}
+
+export async function syncPendingVocabulary(userId: string | null = null): Promise<void> {
+  const ownerId = userId ?? await getCurrentAuthUserId();
+  if (!ownerId) return;
+  const key = savedVocabularyKey(ownerId);
+  const raw = await AsyncStorage.getItem(key);
+  let local: SavedVocabulary[] = [];
+  try { local = raw ? JSON.parse(raw) as SavedVocabulary[] : []; } catch { return; }
+  for (const item of local.filter((entry) => entry.user_vocabulary_id < 0)) {
+    if (await getCurrentAuthUserId() !== ownerId) return;
+    try {
+      const saved = await requestLearningApi<{ user_vocabulary_id: number; vocabulary_id: number }>('/vocabulary', { method: 'POST', body: JSON.stringify({
+        word: item.word, definition: item.definition, example: item.example, lesson_id: item.lesson_id ?? null,
+      }) });
+      if (item.status === 'known') {
+        await requestLearningApi(`/vocabulary/${saved.user_vocabulary_id}/reviewed`, { method: 'POST' });
+      }
+      const currentRaw = await AsyncStorage.getItem(key);
+      const current = currentRaw ? JSON.parse(currentRaw) as SavedVocabulary[] : [];
+      if (current.some((entry) => entry.user_vocabulary_id === item.user_vocabulary_id && JSON.stringify(entry) === JSON.stringify(item))) {
+        await AsyncStorage.setItem(key, JSON.stringify(current.map((entry) => entry.user_vocabulary_id === item.user_vocabulary_id
+          ? { ...entry, user_vocabulary_id: saved.user_vocabulary_id, vocabulary_id: saved.vocabulary_id }
+          : entry)));
+      }
+    } catch { /* Retry when the backend becomes available. */ }
+  }
+}
 async function readSavedVocabulary(userId: string | null): Promise<SavedVocabulary[]> {
-  const key = `elevate.saved-vocabulary.v1.${userId ? encodeURIComponent(userId) : 'guest'}`;
+  const key = savedVocabularyKey(userId);
   const raw = await AsyncStorage.getItem(key);
   let local: SavedVocabulary[] = [];
   try { local = raw ? JSON.parse(raw) as SavedVocabulary[] : []; } catch { local = []; }
   if (!userId) return local;
+  await syncPendingVocabulary(userId);
   if (await getCurrentAuthUserId() !== userId) return [];
   try {
     const remote = await requestLearningApi<SavedVocabulary[]>('/vocabulary');
     if (await getCurrentAuthUserId() !== userId) return [];
-    const merged = new Map(local.map((item) => [item.word.toLocaleLowerCase(), item]));
-    for (const item of remote) merged.set(item.word.toLocaleLowerCase(), item);
+    const stillPendingRaw = await AsyncStorage.getItem(key);
+    const stillPending = stillPendingRaw ? JSON.parse(stillPendingRaw) as SavedVocabulary[] : [];
+    const merged = new Map(remote.map((item) => [item.word.toLocaleLowerCase(), item]));
+    for (const item of stillPending) if (item.user_vocabulary_id < 0 || item.status === 'known' && merged.get(item.word.toLocaleLowerCase())?.status === 'learning') merged.set(item.word.toLocaleLowerCase(), item);
     local = [...merged.values()];
     await AsyncStorage.setItem(key, JSON.stringify(local));
   } catch { /* keep the on-device collection available offline */ }
@@ -91,8 +127,10 @@ export async function getSavedVocabulary(): Promise<SavedVocabulary[]> {
 
 export async function saveVocabulary(item: { word: string; definition?: string; example?: string; lesson_id?: number | null }): Promise<void> {
   const userId = await getCurrentAuthUserId();
-  const key = `elevate.saved-vocabulary.v1.${userId ? encodeURIComponent(userId) : 'guest'}`;
-  const current = await readSavedVocabulary(userId);
+  const key = savedVocabularyKey(userId);
+  const raw = await AsyncStorage.getItem(key);
+  let current: SavedVocabulary[] = [];
+  try { current = raw ? JSON.parse(raw) as SavedVocabulary[] : []; } catch { /* Start a fresh local list. */ }
   const existing = current.find((saved) => saved.word.toLocaleLowerCase() === item.word.toLocaleLowerCase());
   const localItem: SavedVocabulary = {
     user_vocabulary_id: existing?.user_vocabulary_id ?? -Date.now(),
@@ -101,59 +139,80 @@ export async function saveVocabulary(item: { word: string; definition?: string; 
     definition: item.definition ?? '',
     example: item.example ?? '',
     status: 'learning',
+    lesson_id: item.lesson_id ?? null,
   };
   await AsyncStorage.setItem(key, JSON.stringify([localItem, ...current.filter((saved) => saved.word.toLocaleLowerCase() !== item.word.toLocaleLowerCase())]));
   if (!userId || await getCurrentAuthUserId() !== userId) return;
-  try {
-    await requestLearningApi('/vocabulary', { method: 'POST', body: JSON.stringify(item) });
-    const synced = await requestLearningApi<SavedVocabulary[]>('/vocabulary');
-    await AsyncStorage.setItem(key, JSON.stringify(synced));
-  } catch { /* locally saved and retried when the list is loaded online */ }
+  void syncPendingVocabulary(userId).catch(() => undefined);
 }
 
 export async function markVocabularyKnown(id: number): Promise<void> {
   const userId = await getCurrentAuthUserId();
-  const key = `elevate.saved-vocabulary.v1.${userId ? encodeURIComponent(userId) : 'guest'}`;
-  const current = await readSavedVocabulary(userId);
+  const key = savedVocabularyKey(userId);
+  const current: SavedVocabulary[] = JSON.parse(await AsyncStorage.getItem(key) ?? '[]');
   const next = current.map((item) => item.user_vocabulary_id === id ? { ...item, status: 'known' as const } : item);
   await AsyncStorage.setItem(key, JSON.stringify(next));
   if (userId && id > 0 && await getCurrentAuthUserId() === userId) {
-    await requestLearningApi(`/vocabulary/${id}/reviewed`, { method: 'POST' }).catch(() => undefined);
+    await enqueue(userId, { path: `/vocabulary/${id}/reviewed`, method: 'POST' });
   }
 }
 
 export async function uploadPracticeRecording(sessionId: string, uri: string): Promise<void> {
-  const form = new FormData();
-  if (Platform.OS === 'web') {
-    const audio = await fetch(uri).then((response) => response.blob());
-    form.append('file', audio, 'practice-recording.webm');
-  } else {
-    form.append('file', { uri, name: 'practice-recording.m4a', type: 'audio/mp4' } as unknown as Blob);
-  }
-  await requestLearningApi(`/sessions/${encodeURIComponent(sessionId)}/recordings`, { method: 'POST', body: form });
+  const owner = await getCurrentAuthUserId();
+  if (!owner) return;
+  await persistRecording(owner, sessionId, uri);
+  await enqueue(owner, { path: '/sessions/' + encodeURIComponent(sessionId) + '/recordings', method: 'POST', recording: sessionId });
 }
 
 export async function savePronunciationFeedback(sessionId: string, detail: string, score?: number): Promise<void> {
-  await requestLearningApi(`/sessions/${encodeURIComponent(sessionId)}/pronunciation-feedback`, {
-    method: 'POST', body: JSON.stringify({ pronunciation_score: score ?? null, detailed_feedback: detail }),
+  const owner = await getCurrentAuthUserId();
+  if (owner) await enqueue(owner, {
+    path: '/sessions/' + encodeURIComponent(sessionId) + '/pronunciation-feedback', method: 'POST',
+    body: JSON.stringify({ pronunciation_score: score ?? null, detailed_feedback: detail }),
   });
 }
 
 export async function loadReminderSettings(): Promise<ReminderSettings> {
+  const owner = await getCurrentAuthUserId();
+  const key = reminderKey(owner);
+  const defaults = { enabled: false, local_time: '19:00', weekdays: [0, 1, 2, 3, 4, 5, 6] };
   try {
+    if (!owner) return JSON.parse(await AsyncStorage.getItem(key) ?? 'null') ?? defaults;
+    const queued = await pendingOperation(owner, '/reminders');
+    if (queued?.body) return JSON.parse(queued.body);
     const saved = await requestLearningApi<ReminderSettings>('/reminders');
-    await AsyncStorage.setItem(REMINDER_KEY, JSON.stringify(saved));
+    if (await getCurrentAuthUserId() !== owner) return defaults;
+    const changed = await pendingOperation(owner, '/reminders');
+    if (changed?.body) return JSON.parse(changed.body);
+    await AsyncStorage.setItem(key, JSON.stringify(saved));
     return saved;
   } catch {
-    const raw = await AsyncStorage.getItem(REMINDER_KEY);
+    if (await getCurrentAuthUserId() !== owner) return defaults;
+    const raw = await AsyncStorage.getItem(key);
     if (raw) {
       try { return JSON.parse(raw) as ReminderSettings; } catch { /* use defaults */ }
     }
-    return { enabled: false, local_time: '19:00', weekdays: [0, 1, 2, 3, 4, 5, 6] };
+    return defaults;
   }
 }
 
-export async function updateReminderSettings(settings: ReminderSettings): Promise<{ settings: ReminderSettings; scheduled: boolean }> {
+let scheduleWork = Promise.resolve();
+function changeSchedule<T>(action: () => Promise<T>) {
+  const next = scheduleWork.then(action);
+  scheduleWork = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+export function restoreAccountReminders(owner: string | null) {
+  return changeSchedule(async () => {
+    if (Platform.OS === 'web' || await getCurrentAuthUserId() !== owner) return;
+    const raw = await AsyncStorage.getItem(reminderKey(owner));
+    const settings: ReminderSettings = raw ? JSON.parse(raw) : { enabled: false, local_time: '19:00', weekdays: [] };
+    await scheduleReminder(settings, owner, false);
+  });
+}
+
+async function scheduleReminder(settings: ReminderSettings, owner: string | null, askPermission: boolean) {
   let scheduled = false;
   if (Platform.OS !== 'web') {
     const existing = await Notifications.getAllScheduledNotificationsAsync();
@@ -164,19 +223,31 @@ export async function updateReminderSettings(settings: ReminderSettings): Promis
         name: 'Nhắc luyện tập', importance: Notifications.AndroidImportance.DEFAULT,
       });
       let permission = await Notifications.getPermissionsAsync();
-      if (!permission.granted) permission = await Notifications.requestPermissionsAsync();
+      if (!permission.granted) {
+        if (!askPermission) return false;
+        permission = await Notifications.requestPermissionsAsync();
+      }
       if (!permission.granted) throw new Error('NOTIFICATION_PERMISSION_DENIED');
       const [hour, minute] = settings.local_time.split(':').map(Number);
       await Promise.all(settings.weekdays.map((day) => Notifications.scheduleNotificationAsync({
-        content: { title: 'Đến giờ luyện nói rồi!', body: 'Dành 15 phút luyện tiếng Anh hôm nay nhé.', data: { tag: REMINDER_TAG } },
+        content: { title: 'Đến giờ luyện nói rồi!', body: 'Dành 15 phút luyện tiếng Anh hôm nay nhé.', data: { tag: REMINDER_TAG, owner } },
         trigger: { type: Notifications.SchedulableTriggerInputTypes.WEEKLY, weekday: day + 1, hour, minute, channelId: 'practice-reminders' },
       })));
       scheduled = settings.weekdays.length > 0;
     }
   }
-  await AsyncStorage.setItem(REMINDER_KEY, JSON.stringify(settings));
-  await requestLearningApi('/reminders', { method: 'PUT', body: JSON.stringify(settings) }).catch(() => undefined);
-  return { settings, scheduled };
+  return scheduled;
+}
+
+export async function updateReminderSettings(settings: ReminderSettings): Promise<{ settings: ReminderSettings; scheduled: boolean }> {
+  const owner = await getCurrentAuthUserId();
+  return changeSchedule(async () => {
+    if (await getCurrentAuthUserId() !== owner) throw new Error('AUTH_USER_CHANGED');
+    const scheduled = await scheduleReminder(settings, owner, true);
+    await AsyncStorage.setItem(reminderKey(owner), JSON.stringify(settings));
+    if (owner) await enqueue(owner, { path: '/reminders', method: 'PUT', body: JSON.stringify(settings) });
+    return { settings, scheduled };
+  });
 }
 
 export async function getNotifications() {

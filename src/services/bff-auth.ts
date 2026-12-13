@@ -1,30 +1,13 @@
 import * as SecureStore from 'expo-secure-store';
-import Constants from 'expo-constants';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { apiUrl } from './api-config';
 import { Platform } from 'react-native';
-import { ApiServiceError, requestJson, requestResponse, type ApiRequestOptions } from './api-errors';
+import { ApiServiceError, isRecord, requestJson, requestResponse, type ApiRequestOptions } from './api-errors';
 import type { AuthProvider, AuthUser } from './auth-provider';
 
 const SESSION_KEY = 'elevate.session';
-const configuredBaseUrl = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/$/, '');
-
-function getApiBaseUrl(): string {
-  if (!configuredBaseUrl) throw new ApiServiceError('Chưa cấu hình địa chỉ backend trong EXPO_PUBLIC_API_URL.', 'configuration');
-  if (Platform.OS === 'web' || !__DEV__) return configuredBaseUrl;
-
-  try {
-    const configured = new URL(configuredBaseUrl);
-    if (configured.hostname !== 'localhost' && configured.hostname !== '127.0.0.1') return configuredBaseUrl;
-    const hostUri = Constants.expoConfig?.hostUri;
-    if (!hostUri) return configuredBaseUrl;
-    const host = new URL(`http://${hostUri}`).hostname;
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && !host.startsWith('127.')) return `http://${host}:8000`;
-  } catch {
-    // The backend request will provide the useful configuration/network error.
-  }
-  return configuredBaseUrl;
-}
-
-type AuthResponse = { user?: AuthUser; session_token?: string; detail?: string };
+const USER_KEY = 'elevate.session.user';
+type AuthResponse = { user?: AuthUser; session_token?: string };
 let sessionToken: string | null = null;
 let currentUser: AuthUser | null = null;
 let restorePromise: Promise<void> | undefined;
@@ -43,18 +26,20 @@ function publish(user: AuthUser | null) {
 }
 
 async function request(path: string, body?: Record<string, string>, method = 'POST'): Promise<AuthResponse> {
-  const headers: Record<string, string> = { Accept: 'application/json', 'X-Elevate-Client': Platform.OS === 'web' ? 'web' : 'native' };
-  if (body) headers['Content-Type'] = 'application/json';
-  if (Platform.OS !== 'web' && sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
-  const data = await requestJson<AuthResponse>(`${getApiBaseUrl()}/api/auth${path}`, {
-      method,
-      headers,
-      credentials: Platform.OS === 'web' ? 'include' : 'omit',
-      ...(body ? { body: JSON.stringify(body) } : {}),
-    },
-    { networkMessage: 'NETWORK_REQUEST_FAILED', httpErrorMessage: 'AUTH_REQUEST_FAILED' },
-  );
-  return data;
+  const init = authenticatedRequest({ method, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const data = await requestJson<unknown>(apiUrl('/api/auth' + path), init, {
+    networkMessage: 'NETWORK_REQUEST_FAILED', httpErrorMessage: 'AUTH_REQUEST_FAILED',
+  });
+  if (!isRecord(data) || (data.user !== undefined && !isAuthUser(data.user))
+      || (data.session_token !== undefined && typeof data.session_token !== 'string')) {
+    throw new ApiServiceError('Dữ liệu phiên đăng nhập không hợp lệ.', 'invalid-response');
+  }
+  return { user: data.user, session_token: data.session_token };
+}
+
+function isAuthUser(value: unknown): value is AuthUser {
+  return isRecord(value) && typeof value.uid === 'string' && value.uid.length > 0
+    && typeof value.email === 'string' && typeof value.displayName === 'string';
 }
 
 async function ensureNativeSession() {
@@ -64,33 +49,32 @@ async function ensureNativeSession() {
   }
 }
 
-function apiRequestHeaders(init: RequestInit): Record<string, string> {
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'X-Elevate-Client': Platform.OS === 'web' ? 'web' : 'native',
-    ...(init.body && !(typeof FormData !== 'undefined' && init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-    ...(init.headers as Record<string, string> | undefined),
-  };
-  if (Platform.OS !== 'web' && sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
+function apiRequestHeaders(init: RequestInit): Headers {
+  const headers = new Headers(init.headers);
+  if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+  headers.set('X-Elevate-Client', Platform.OS === 'web' ? 'web' : 'native');
+  const isForm = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  if (init.body && !isForm && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  if (Platform.OS !== 'web' && sessionToken) headers.set('Authorization', 'Bearer ' + sessionToken);
   return headers;
+}
+
+function authenticatedRequest(init: RequestInit): RequestInit {
+  return { ...init, headers: apiRequestHeaders(init), credentials: Platform.OS === 'web' ? 'include' : 'omit' };
 }
 
 export async function requestApi<T>(path: string, init: RequestInit = {}, options: ApiRequestOptions = {}): Promise<T> {
   await ensureNativeSession();
-  return requestJson<T>(`${getApiBaseUrl()}${path}`, {
-    ...init,
-    headers: apiRequestHeaders(init),
-    credentials: Platform.OS === 'web' ? 'include' : 'omit',
-  }, { networkMessage: 'NETWORK_REQUEST_FAILED', httpErrorMessage: 'API_REQUEST_FAILED', ...options });
+  return requestJson<T>(apiUrl(path), authenticatedRequest(init), {
+    networkMessage: 'NETWORK_REQUEST_FAILED', httpErrorMessage: 'API_REQUEST_FAILED', ...options,
+  });
 }
 
 export async function requestApiResponse(path: string, init: RequestInit = {}, options: ApiRequestOptions = {}): Promise<Response> {
   await ensureNativeSession();
-  return requestResponse(`${getApiBaseUrl()}${path}`, {
-    ...init,
-    headers: apiRequestHeaders(init),
-    credentials: Platform.OS === 'web' ? 'include' : 'omit',
-  }, { networkMessage: 'NETWORK_REQUEST_FAILED', httpErrorMessage: 'API_REQUEST_FAILED', ...options });
+  return requestResponse(apiUrl(path), authenticatedRequest(init), {
+    networkMessage: 'NETWORK_REQUEST_FAILED', httpErrorMessage: 'API_REQUEST_FAILED', ...options,
+  });
 }
 
 export async function getApiAuthHeaders(): Promise<Record<string, string>> {
@@ -116,6 +100,7 @@ async function acceptSession(data: AuthResponse) {
     }
   }
   generation += 1;
+  await AsyncStorage.setItem(USER_KEY, JSON.stringify(data.user)).catch(() => undefined);
   publish(data.user);
   return data.user;
 }
@@ -123,13 +108,32 @@ async function acceptSession(data: AuthResponse) {
 async function restoreSession() {
   const savedGeneration = generation;
   try {
-    if (Platform.OS !== 'web') sessionToken = await SecureStore.getItemAsync(SESSION_KEY);
+    if (Platform.OS !== 'web') {
+      const stored = await SecureStore.getItemAsync(SESSION_KEY);
+      if (generation !== savedGeneration) return;
+      sessionToken = stored;
+    }
     const data = await request('/session', undefined, 'GET');
-    if (generation === savedGeneration) publish(data.user ?? null);
-  } catch {
     if (generation === savedGeneration) {
+      if (data.user) await AsyncStorage.setItem(USER_KEY, JSON.stringify(data.user)).catch(() => undefined);
+      if (generation === savedGeneration) publish(data.user ?? null);
+    }
+  } catch (error) {
+    if (generation === savedGeneration) {
+      if (error instanceof ApiServiceError && (error.kind === 'network' || error.status === 503)) {
+        const cachedRaw = await AsyncStorage.getItem(USER_KEY).catch(() => null);
+        if (generation !== savedGeneration) return;
+        try {
+          const cached: unknown = cachedRaw ? JSON.parse(cachedRaw) : null;
+          if (isAuthUser(cached) && (Platform.OS === 'web' || sessionToken)) {
+            publish(cached);
+            return;
+          }
+        } catch { /* Clear invalid cached identity below. */ }
+      }
       sessionToken = null;
       if (Platform.OS !== 'web') await SecureStore.deleteItemAsync(SESSION_KEY).catch(() => undefined);
+      await AsyncStorage.removeItem(USER_KEY).catch(() => undefined);
       publish(null);
     }
   }
@@ -154,6 +158,12 @@ export async function getCurrentAuthUserId(): Promise<string | null> {
   return currentUser?.uid ?? null;
 }
 
+/** A new login starts a new cache lifetime, including a login to the same account. */
+export async function getSessionCacheScope(): Promise<number | null> {
+  if (!currentUser) await getCurrentAuthUserId();
+  return currentUser ? generation : null;
+}
+
 async function register(email: string, password: string, displayName: string) {
   return acceptSession(await request('/register', { email: email.trim(), password, display_name: displayName.trim() }));
 }
@@ -175,6 +185,7 @@ async function logout() {
     generation += 1;
     sessionToken = null;
     if (Platform.OS !== 'web') await SecureStore.deleteItemAsync(SESSION_KEY).catch(() => undefined);
+    await AsyncStorage.removeItem(USER_KEY).catch(() => undefined);
     publish(null);
   }
 }

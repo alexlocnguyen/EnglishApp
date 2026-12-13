@@ -11,6 +11,8 @@ import logging
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -49,6 +51,9 @@ kokoro_lock = asyncio.Lock()
 logger = logging.getLogger("elevate-backend")
 
 
+request_log_id: ContextVar[str | None] = ContextVar("request_log_id", default=None)
+
+
 class JsonLogFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         event: dict[str, Any] = {
@@ -61,6 +66,8 @@ class JsonLogFormatter(logging.Formatter):
             value = getattr(record, key, None)
             if value is not None:
                 event[key] = value
+        if "request_id" not in event and (request_id := request_log_id.get()):
+            event["request_id"] = request_id
         if record.exc_info:
             event["exception_type"] = record.exc_info[0].__name__ if record.exc_info[0] else "Exception"
         return json.dumps(event, ensure_ascii=False, separators=(",", ":"))
@@ -72,7 +79,16 @@ logger.handlers.clear()
 logger.addHandler(_log_handler)
 logger.setLevel(logging.INFO)
 logger.propagate = False
-app = FastAPI(title="Elevate English AI API", version="1.0.0")
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(55, connect=10)) as client:
+        application.state.gemini_client = client
+        yield
+
+
+app = FastAPI(title="Elevate English AI API", version="1.0.0", lifespan=lifespan)
 ai_router = APIRouter(prefix="/api", tags=["AI"], dependencies=[Depends(current_user)])
 app.include_router(auth_router)
 app.include_router(learning_router)
@@ -82,12 +98,15 @@ app.add_middleware(
     allow_credentials="*" not in settings.origins,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
 
 
 @app.middleware("http")
 async def log_request_metrics(request: Request, call_next):
+    """Measure one request and correlate its provider events using X-Request-ID."""
     request_id = uuid.uuid4().hex
+    context = request_log_id.set(request_id)
     started_at = time.perf_counter()
     try:
         response = await call_next(request)
@@ -104,6 +123,8 @@ async def log_request_metrics(request: Request, call_next):
             },
         )
         raise
+    finally:
+        request_log_id.reset(context)
     response.headers["X-Request-ID"] = request_id
     logger.info(
         "http_request_completed",
@@ -131,6 +152,7 @@ def get_kokoro_pipeline():
     return KPipeline(lang_code=settings.kokoro_lang_code)
 
 
+@lru_cache(maxsize=16)
 def generate_kokoro_wav(text: str) -> bytes:
     import numpy as np
     import soundfile as sf
@@ -228,17 +250,33 @@ def require_api_key() -> str:
     return settings.gemini_api_key.strip()
 
 
+def _gemini_envelope(response: httpx.Response) -> dict[str, Any]:
+    """Read the provider HTTP body or raise a gateway error for a malformed envelope."""
+    try:
+        envelope = response.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Invalid Gemini response.") from exc
+    if not isinstance(envelope, dict):
+        raise HTTPException(status_code=502, detail="Invalid Gemini response.")
+    return envelope
+
+
 def _json_text(response: dict[str, Any]) -> str:
     try:
-        return response["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except (KeyError, IndexError, TypeError) as exc:
+        text = response["candidates"][0]["content"]["parts"][0]["text"]
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Missing candidate text")
+        return text.strip()
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
         prompt_feedback = response.get("promptFeedback")
         if prompt_feedback:
             raise HTTPException(status_code=422, detail="AI không thể xử lý nội dung audio này.") from exc
         raise HTTPException(status_code=502, detail="AI trả về nội dung rỗng hoặc không đúng định dạng.") from exc
 
 
-def _parse_json(text: str) -> dict[str, Any]:
+def _model_object(response: dict[str, Any]) -> dict[str, Any]:
+    """Decode a Gemini candidate into a JSON object, accepting Markdown fences."""
+    text = _json_text(response)
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.IGNORECASE)
     try:
         value = json.loads(cleaned)
@@ -268,7 +306,11 @@ async def gemini_generate(
     body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": config}
     started_at = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(55, connect=10)) as client:
+        client = getattr(app.state, "gemini_client", None)
+        if client is None:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(55, connect=10)) as temporary_client:
+                response = await temporary_client.post(url, headers={"x-goog-api-key": api_key}, json=body)
+        else:
             response = await client.post(url, headers={"x-goog-api-key": api_key}, json=body)
     except httpx.TimeoutException as exc:
         logger.warning(
@@ -304,7 +346,7 @@ async def gemini_generate(
         if response.status_code in (401, 403):
             raise HTTPException(status_code=503, detail="Gemini API key không hợp lệ hoặc chưa có quyền dùng model.")
         raise HTTPException(status_code=502, detail="Gemini API không xử lý được yêu cầu này.")
-    return response.json()
+    return _gemini_envelope(response)
 
 
 def decode_audio(audio_base64: str) -> bytes:
@@ -378,7 +420,7 @@ async def health() -> dict[str, Any]:
 
 @ai_router.post("/voice-turn")
 async def voice_turn(request: VoiceTurnRequest) -> dict[str, Any]:
-    """Transcribe an audio turn and generate a conversational reply and suggestions."""
+    """Accept base64 audio, MIME type and topic. Return transcript, translation, reply, suggestions and feedback."""
     audio = decode_audio(request.audio_base64)
     prompt = f"""You are a friendly, patient English speaking partner for a Vietnamese learner.
 Topic: {request.topic}
@@ -411,7 +453,7 @@ Return ONLY JSON with keys transcript, translation, reply, suggestions (array of
         response_schema=voice_schema,
         max_output_tokens=1200,
     )
-    result = _parse_json(_json_text(response))
+    result = _model_object(response)
     return {
         "transcript": _string(result.get("transcript")),
         "translation": _string(result.get("translation")),
@@ -424,14 +466,14 @@ Return ONLY JSON with keys transcript, translation, reply, suggestions (array of
 
 @ai_router.post("/chat-turn")
 async def chat_turn(request: ChatTurnRequest) -> dict[str, Any]:
-    """Generate a conversational response for a typed learner message."""
+    """Accept a message and topic. Return an English transcript, Vietnamese translation, reply, suggestions and feedback."""
     prompt = f"""You are a friendly, patient English conversation partner for a Vietnamese learner.
 Topic: {request.topic}
 Learner message (may be Vietnamese or English): {request.message}
 Keep the practice focused on the topic above. If the learner goes off-topic, briefly acknowledge them kindly, then immediately steer back with a natural question connected to the original topic; do not continue the unrelated subject. Keep both reply and suggestions on-topic. Understand their intent. Set transcript to a natural English version of what they meant (if already English, transcribe/correct it naturally). Set translation to a concise Vietnamese meaning. Reply in simple natural English, usually one or two sentences and one question. Give two short English ideas for what the learner could say next. Give brief, kind Vietnamese feedback if there is a useful English improvement; don't criticize their use of Vietnamese.
 Return ONLY JSON with keys transcript, translation, reply, suggestions (array of strings), feedback."""
     response = await gemini_generate([{"text": prompt}])
-    result = _parse_json(_json_text(response))
+    result = _model_object(response)
     return {
         "transcript": _string(result.get("transcript")),
         "translation": _string(result.get("translation")),
@@ -443,7 +485,7 @@ Return ONLY JSON with keys transcript, translation, reply, suggestions (array of
 
 @ai_router.post("/ai/speaking-feedback")
 async def speaking_feedback(request: FeedbackRequest) -> dict[str, Any]:
-    """Return validated grammar and actionable feedback for a practice transcript."""
+    """Evaluate a topic and transcript. Return a summary and two validated FeedbackItem records."""
     prompt = f"""Evaluate this English practice transcript for a Vietnamese learner.
 Topic: {request.topic}
 Transcript: {request.transcript}
@@ -470,7 +512,7 @@ Give concise, encouraging, actionable Vietnamese feedback. Assess overall gramma
         "required": ["summary", "feedback"],
     }
     response = await gemini_generate([{"text": prompt}], response_schema=schema, max_output_tokens=900)
-    result = _parse_json(_json_text(response))
+    result = _model_object(response)
     feedback = result.get("feedback")
     if not isinstance(feedback, list):
         feedback = []
@@ -492,7 +534,7 @@ async def _minhqnd_lookup(term: str) -> dict[str, Any] | None:
         if response.status_code == 404:
             return None
         if response.status_code != 200:
-            logger.warning("minhqnd dictionary API returned HTTP %s", response.status_code)
+            logger.warning("dictionary_lookup_failed", extra={"provider": "minhqnd", "status_code": response.status_code})
             raise HTTPException(status_code=502, detail="Từ điển minhqnd đang gặp lỗi khi tra cứu.")
         payload = response.json()
         if not isinstance(payload, dict) or payload.get("exists") is not True:
@@ -543,7 +585,7 @@ def _minhqnd_vietnamese_definition(entry: dict[str, Any]) -> tuple[str, str] | N
 
 @ai_router.post("/ai/topic-vocabulary")
 async def topic_vocabulary(request: VocabularyRequest) -> dict[str, Any]:
-    """Return topic vocabulary candidates verified against the minhqnd dictionary."""
+    """Use the topic and transcript to return a level, verified verbs and a phrase with Vietnamese definitions."""
     prompt = f"""Choose useful vocabulary for a Vietnamese learner based on this English practice.
 Topic: {request.topic}
 Learner transcript: {request.transcript}
@@ -559,7 +601,7 @@ Return only the requested structured data."""
         "required": ["level", "verbs", "phrases"],
     }
     generated = await gemini_generate([{"text": prompt}], response_schema=schema, max_output_tokens=700)
-    candidates = _parse_json(_json_text(generated))
+    candidates = _model_object(generated)
 
     validated_verbs: list[dict[str, str]] = []
     for candidate in candidates.get("verbs", []) if isinstance(candidates.get("verbs"), list) else []:
@@ -607,7 +649,7 @@ Return only the requested structured data."""
 
 @ai_router.post("/translate")
 async def translate(request: TextRequest) -> dict[str, str]:
-    """Translate English text into natural Vietnamese."""
+    """Return the Vietnamese translation of the supplied English text in the translation field."""
     prompt = "Translate the following English text to natural Vietnamese. Return only the translation, preserving meaning and tone: " + request.text
     response = await gemini_generate([{"text": prompt}], json_response=False)
     return {"translation": _json_text(response)}
@@ -618,7 +660,7 @@ async def analyze_audio(
     file: UploadFile = File(...),
     target_sentence: str = Form(default="", max_length=1000),
 ) -> dict[str, Any]:
-    """Transcribe uploaded audio and estimate overall pronunciation clarity."""
+    """Accept an audio upload and optional target sentence. Return the transcript, clarity score, feedback and word analysis."""
     audio = await file.read(settings.max_audio_mb * 1024 * 1024 + 1)
     if not audio:
         raise HTTPException(status_code=400, detail="Tệp audio trống.")
@@ -662,7 +704,7 @@ Transcribe only English speech that is actually audible. Give an overall, approx
         response_schema=response_schema,
         max_output_tokens=3072,
     )
-    result = _parse_json(_json_text(response))
+    result = _model_object(response)
     try:
         score = max(0, min(100, int(result.get("score", 0))))
     except (TypeError, ValueError):
@@ -682,12 +724,12 @@ Transcribe only English speech that is actually audible. Give an overall, approx
 
 @ai_router.get("/speech")
 async def speech(text: str = Query(min_length=1, max_length=500)) -> Response:
-    """Synthesize a short English sentence to WAV audio with Kokoro."""
+    """Synthesize the text query with Kokoro and return WAV bytes with media type audio/wav."""
     try:
         async with kokoro_lock:
             audio_bytes = await run_in_threadpool(generate_kokoro_wav, text)
     except Exception as exc:
-        logger.exception("Kokoro TTS generation failed")
+        logger.exception("tts_generation_failed", extra={"provider": "kokoro"})
         raise HTTPException(
             status_code=503,
             detail="Kokoro chưa sẵn sàng. Hãy cài requirements, cài espeak-ng và kiểm tra log backend.",

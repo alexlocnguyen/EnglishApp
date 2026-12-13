@@ -21,6 +21,7 @@ IDENTITY_API = "https://identitytoolkit.googleapis.com/v1/accounts"
 TOKEN_API = "https://securetoken.googleapis.com/v1/token"
 COOKIE_NAME = "elevate_session"
 SESSION_MAX_AGE = 60 * 60 * 24 * 30
+SESSION_REFRESH_INTERVAL = 5 * 60
 
 
 class BffSettings(BaseSettings):
@@ -122,6 +123,7 @@ def _database():
 
 
 def _token_hash(token: str) -> str:
+    """Compute the SHA-256 lookup key for an opaque BFF session credential."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -139,11 +141,43 @@ def current_user(request: Request) -> dict[str, str]:
         raise HTTPException(status_code=401, detail="AUTH_SESSION_REQUIRED")
     with _database() as connection:
         row = connection.execute(
-            "SELECT uid,email,display_name,created_at FROM auth_sessions WHERE token_hash = ?",
+            "SELECT uid,email,display_name,created_at,token_expires_at,refresh_token FROM auth_sessions WHERE token_hash = ?",
             (_token_hash(token),),
         ).fetchone()
     if row is None or row["created_at"] + SESSION_MAX_AGE <= time.time():
         raise HTTPException(status_code=401, detail="AUTH_SESSION_EXPIRED")
+    if row["token_expires_at"] <= time.time() + 60:
+        try:
+            crypto = _fernet()
+            refresh_token = crypto.decrypt(row["refresh_token"].encode()).decode()
+            with httpx.Client(timeout=httpx.Timeout(12, connect=5)) as client:
+                response = client.post(
+                    f"{TOKEN_API}?key={_api_key()}",
+                    data={"grant_type": "refresh_token", "refresh_token": refresh_token},
+                )
+            if response.status_code in {400, 401}:
+                with _database() as connection:
+                    connection.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (_token_hash(token),))
+                raise HTTPException(status_code=401, detail="AUTH_SESSION_EXPIRED")
+            response.raise_for_status()
+            refreshed = response.json()
+            next_id_token = refreshed["id_token"]
+            next_refresh_token = refreshed.get("refresh_token", refresh_token)
+            expires_in = int(refreshed["expires_in"])
+            with _database() as connection:
+                connection.execute(
+                    "UPDATE auth_sessions SET refresh_token=?,id_token=?,token_expires_at=? WHERE token_hash=?",
+                    (crypto.encrypt(next_refresh_token.encode()).decode(), crypto.encrypt(next_id_token.encode()).decode(),
+                     time.time() + min(expires_in, SESSION_REFRESH_INTERVAL), _token_hash(token)),
+                )
+        except HTTPException:
+            raise
+        except (InvalidToken, KeyError, TypeError, ValueError) as exc:
+            with _database() as connection:
+                connection.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (_token_hash(token),))
+            raise HTTPException(status_code=401, detail="AUTH_SESSION_EXPIRED") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=503, detail="AUTH_PROVIDER_UNAVAILABLE") from exc
     return {"uid": row["uid"], "email": row["email"], "displayName": row["display_name"]}
 
 
@@ -187,6 +221,7 @@ def _user(data: dict[str, Any], display_name: str = "") -> dict[str, str]:
 
 
 def _store_session(user: dict[str, str], firebase: dict[str, Any]) -> str:
+    """Store the user and encrypted Firebase tokens. Return the opaque client credential."""
     refresh_token = firebase.get("refreshToken")
     id_token = firebase.get("idToken")
     if not isinstance(refresh_token, str) or not isinstance(id_token, str):
@@ -197,7 +232,7 @@ def _store_session(user: dict[str, str], firebase: dict[str, Any]) -> str:
     values = (
         _token_hash(session_token), user["uid"], user["email"], user["displayName"],
         crypto.encrypt(refresh_token.encode()).decode(), crypto.encrypt(id_token.encode()).decode(),
-        time.time() + max(expires_in, 60), time.time(),
+        time.time() + min(max(expires_in, 60), SESSION_REFRESH_INTERVAL), time.time(),
     )
     with _database() as connection:
         connection.execute(
@@ -208,6 +243,7 @@ def _store_session(user: dict[str, str], firebase: dict[str, Any]) -> str:
 
 
 def _set_session_response(response: Response, request: Request, token: str, user: dict[str, str]) -> dict[str, Any]:
+    """Return the user and deliver the session via an HttpOnly web cookie or native session_token."""
     result: dict[str, Any] = {"user": user}
     if request.headers.get("x-elevate-client") == "web":
         same_site = bff_settings.bff_cookie_samesite.lower()
@@ -238,6 +274,7 @@ async def _create_firebase_session(request: Request, response: Response, firebas
 
 @router.post("/register")
 async def register(payload: RegistrationRequest, request: Request, response: Response) -> dict[str, Any]:
+    """Register an email, password and display name. Return the new user and establish a BFF session."""
     _check_browser_origin(request)
     created = await _firebase_request(":signUp", {"email": payload.email, "password": payload.password, "returnSecureToken": True})
     named = await _firebase_request(":update", {
@@ -248,6 +285,7 @@ async def register(payload: RegistrationRequest, request: Request, response: Res
 
 @router.post("/login")
 async def login(payload: CredentialsRequest, request: Request, response: Response) -> dict[str, Any]:
+    """Authenticate email and password. Return the user and establish a web or native session."""
     _check_browser_origin(request)
     firebase = await _firebase_request(":signInWithPassword", {
         "email": payload.email, "password": payload.password, "returnSecureToken": True,
@@ -257,6 +295,7 @@ async def login(payload: CredentialsRequest, request: Request, response: Respons
 
 @router.post("/password-reset")
 async def password_reset(payload: PasswordResetRequest, request: Request) -> dict[str, bool]:
+    """Request a Firebase reset email for the supplied address. Return the sent flag."""
     _check_browser_origin(request)
     await _firebase_request(":sendOobCode", {"requestType": "PASSWORD_RESET", "email": payload.email})
     return {"sent": True}
@@ -264,6 +303,7 @@ async def password_reset(payload: PasswordResetRequest, request: Request) -> dic
 
 @router.get("/session")
 async def get_session(request: Request) -> dict[str, Any]:
+    """Resolve the request cookie or bearer credential. Return the user, refreshing provider tokens when due."""
     token = _session_credential(request)
     if not token:
         raise HTTPException(status_code=401, detail="AUTH_SESSION_REQUIRED")
@@ -290,7 +330,7 @@ async def get_session(request: Request) -> dict[str, Any]:
             connection.execute(
                 "UPDATE auth_sessions SET refresh_token=?,id_token=?,token_expires_at=? WHERE token_hash=?",
                 (crypto.encrypt(next_refresh.encode()).decode(), crypto.encrypt(next_id_token.encode()).decode(),
-                 time.time() + int(refreshed.get("expires_in", "3600")), _token_hash(token)),
+                 time.time() + min(int(refreshed.get("expires_in", "3600")), SESSION_REFRESH_INTERVAL), _token_hash(token)),
             )
         return {"user": user}
     except HTTPException as exc:
@@ -307,6 +347,7 @@ async def get_session(request: Request) -> dict[str, Any]:
 
 @router.post("/logout")
 async def logout(request: Request, response: Response) -> dict[str, bool]:
+    """Revoke the request credential, expire the web cookie and return the logged_out flag."""
     _check_browser_origin(request)
     token = _session_credential(request)
     if token:

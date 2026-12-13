@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 
@@ -56,7 +57,7 @@ def test_current_user_rejects_unknown_bearer_session(monkeypatch):
 
 
 def test_current_user_resolves_a_valid_session(monkeypatch):
-    row = {"uid": "user-1", "email": "learner@example.com", "display_name": "Learner", "created_at": 4_000_000_000}
+    row = {"uid": "user-1", "email": "learner@example.com", "display_name": "Learner", "created_at": 4_000_000_000, "token_expires_at": 4_000_000_000}
 
     @contextmanager
     def session_database():
@@ -68,6 +69,39 @@ def test_current_user_resolves_a_valid_session(monkeypatch):
     assert auth_bff.current_user(request) == {
         "uid": "user-1", "email": "learner@example.com", "displayName": "Learner",
     }
+
+
+def test_current_user_rejects_revoked_refresh_token(monkeypatch, tmp_path):
+    monkeypatch.setattr(auth_bff.bff_settings, "auth_session_db_path", str(tmp_path / "sessions.sqlite"))
+    monkeypatch.setattr(auth_bff.bff_settings, "auth_session_encryption_key", Fernet.generate_key().decode())
+    user = {"uid": "user-1", "email": "learner@example.com", "displayName": "Learner"}
+    token = auth_bff._store_session(user, {"refreshToken": "refresh-token", "idToken": "id-token"})
+    with auth_bff._database() as connection:
+        row = connection.execute("SELECT token_hash,refresh_token FROM auth_sessions").fetchone()
+        assert row["token_hash"] == auth_bff._token_hash(token)
+        assert row["token_hash"] != token
+        assert row["refresh_token"] != "refresh-token"
+        connection.execute("UPDATE auth_sessions SET token_expires_at=0")
+
+    class FakeClient:
+        def __init__(self, **_):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            pass
+        def post(self, _url, *, data):
+            assert data["refresh_token"] == "refresh-token"
+            return SimpleNamespace(status_code=400)
+
+    monkeypatch.setattr(auth_bff, "_api_key", lambda: "test-key")
+    monkeypatch.setattr(auth_bff.httpx, "Client", FakeClient)
+
+    with pytest.raises(HTTPException) as error:
+        auth_bff.current_user(make_request([(b"authorization", f"Bearer {token}".encode())]))
+    assert error.value.status_code == 401
+    with auth_bff._database() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 0
 
 
 def test_ai_router_applies_session_dependency_to_every_ai_route():
@@ -89,3 +123,15 @@ def test_health_route_remains_public():
 
     assert isinstance(route, APIRoute)
     assert not has_dependency(route.dependant, auth_bff.current_user)
+
+@pytest.mark.parametrize("key", ["", "invalid-key"])
+def test_session_creation_requires_a_valid_encryption_key(monkeypatch, tmp_path, key):
+    db_path = tmp_path / "sessions.sqlite"
+    monkeypatch.setattr(auth_bff.bff_settings, "auth_session_db_path", str(db_path))
+    monkeypatch.setattr(auth_bff.bff_settings, "auth_session_encryption_key", key)
+    with pytest.raises(HTTPException) as error:
+        auth_bff._store_session({"uid": "one", "email": "one@example.org", "displayName": "One"},
+                                {"refreshToken": "refresh", "idToken": "id"})
+    assert error.value.status_code == 503
+    assert error.value.detail == "AUTH_SESSION_NOT_CONFIGURED"
+    assert not db_path.exists()

@@ -1,3 +1,4 @@
+import { PendingChangesNotice } from '../components/PendingChangesNotice';
 import { useEffect, useState } from 'react';
 import { Pressable, Switch, Text, View } from 'react-native';
 import { PageFrame, pageStyles, palette } from '../components/PageFrame';
@@ -85,6 +86,7 @@ export default function SettingsScreen() {
 
   return (
     <PageFrame title="Cài đặt" subtitle="Điều chỉnh trải nghiệm luyện nói">
+      <PendingChangesNotice />
       <Text style={pageStyles.heading}>Tùy chọn luyện tập</Text>
       <Text style={pageStyles.paragraph}>Cài đặt nhắc học được lưu trên thiết bị và đồng bộ với tài khoản khi backend sẵn sàng.</Text>
       <Text style={styles.sectionTitle}>Giọng đọc</Text>

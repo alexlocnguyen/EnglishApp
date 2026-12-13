@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import binascii
 import json
 import uuid
@@ -231,7 +232,12 @@ def user_vocabulary(context=Depends(db_user)):
 def save_vocabulary(payload: VocabularySave, context=Depends(db_user)):
     connection, user_id, _ = context
     vocabulary_id = None
-    if payload.lesson_id:
+    owned = connection.execute("""SELECT v.vocabulary_id FROM user_vocabulary uv
+        JOIN vocabulary v USING(vocabulary_id) WHERE uv.user_id=%s
+        AND v.lesson_id IS NOT DISTINCT FROM %s AND lower(v.word)=lower(%s)
+        LIMIT 1""", (user_id, payload.lesson_id, payload.word)).fetchone()
+    vocabulary_id = owned[0] if owned else None
+    if not vocabulary_id and payload.lesson_id:
         row = connection.execute("SELECT vocabulary_id FROM vocabulary WHERE lesson_id IS NOT DISTINCT FROM %s AND lower(word)=lower(%s)", (payload.lesson_id, payload.word)).fetchone()
         vocabulary_id = row[0] if row else None
     if not vocabulary_id:
@@ -260,7 +266,9 @@ def save_session(payload: SessionPayload, context=Depends(db_user)):
     connection, user_id, _ = context
     created_at = payload.created_at or datetime.now(timezone.utc)
     existing = connection.execute("SELECT session_id FROM practice_sessions WHERE user_id=%s AND client_session_id=%s", (user_id,payload.client_session_id)).fetchone()
-    replace_messages = existing is None or any(isinstance(turn.get("audioBase64"), str) and turn.get("audioBase64") for turn in payload.turns)
+    has_audio_payload = any(isinstance(turn.get("audioBase64"), str) and turn.get("audioBase64") for turn in payload.turns)
+    stored_audio = existing and connection.execute("SELECT 1 FROM audio_recordings WHERE session_id=%s LIMIT 1", (existing[0],)).fetchone()
+    replace_messages = existing is None or (has_audio_payload and not stored_audio)
     row = connection.execute("""INSERT INTO practice_sessions(user_id,lesson_id,client_session_id,topic_label,
         duration_seconds,summary,created_at,transcript) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
         ON CONFLICT(user_id,client_session_id) DO UPDATE SET lesson_id=EXCLUDED.lesson_id,
@@ -329,23 +337,39 @@ def sessions(context=Depends(db_user)):
     connection, user_id, _ = context
     rows = connection.execute("""SELECT session_id,client_session_id,topic_label,created_at,duration_seconds,
         transcript,summary FROM practice_sessions WHERE user_id=%s ORDER BY created_at DESC LIMIT 500""", (user_id,)).fetchall()
+    if not rows:
+        return []
+    session_ids = [row[0] for row in rows]
+    messages = connection.execute("""SELECT session_id,message_id,sender_type,content,translation,feedback,
+        pronunciation_feedback,has_audio FROM practice_messages WHERE session_id = ANY(%s)
+        ORDER BY session_id,sequence_number""", (session_ids,)).fetchall()
+    message_ids = [message[1] for message in messages if message[2] == "user"]
+    suggestions = connection.execute("""SELECT message_id,suggestion_text FROM message_suggestions
+        WHERE message_id = ANY(%s) ORDER BY message_id,position""", (message_ids,)).fetchall() if message_ids else []
+    feedback_rows = connection.execute("""SELECT session_id,title,detail,score FROM session_feedback
+        WHERE session_id = ANY(%s) ORDER BY session_id,position""", (session_ids,)).fetchall()
+    messages_by_session: dict[int, list] = {}
+    suggestions_by_message: dict[int, list[str]] = {}
+    feedback_by_session: dict[int, list[dict[str, Any]]] = {}
+    for message in messages:
+        messages_by_session.setdefault(message[0], []).append(message)
+    for message_id, suggestion in suggestions:
+        suggestions_by_message.setdefault(message_id, []).append(suggestion)
+    for session_id, title, detail, score in feedback_rows:
+        feedback_by_session.setdefault(session_id, []).append({"title": title, "detail": detail, "score": score})
     result = []
     for row in rows:
         session_id = row[0]
-        messages = connection.execute("""SELECT message_id,sender_type,content,translation,feedback,
-            pronunciation_feedback,has_audio FROM practice_messages WHERE session_id=%s ORDER BY sequence_number""", (session_id,)).fetchall()
         turns = []
         current = None
-        for message in messages:
-            if message[1] == "user":
-                suggestions = connection.execute("SELECT suggestion_text FROM message_suggestions WHERE message_id=%s ORDER BY position", (message[0],)).fetchall()
-                current = {"transcript":message[2],"translation":message[3],"feedback":message[4],"pronunciationFeedback":message[5],"hasAudio":message[6],"suggestions":[s[0] for s in suggestions]}
+        for message in messages_by_session.get(session_id, []):
+            if message[2] == "user":
+                current = {"transcript":message[3],"translation":message[4],"feedback":message[5],"pronunciationFeedback":message[6],"hasAudio":message[7],"suggestions":suggestions_by_message.get(message[1], [])}
                 turns.append(current)
             elif current is not None:
-                current["reply"] = message[2]
+                current["reply"] = message[3]
                 current = None
-        feedback = connection.execute("SELECT title,detail,score FROM session_feedback WHERE session_id=%s ORDER BY position", (session_id,)).fetchall()
-        result.append({"id":row[1],"topic":row[2],"createdAt":row[3].isoformat(),"durationSeconds":row[4],"transcript":row[5],"summary":row[6],"turns":turns,"feedback":[{"title":x[0],"detail":x[1],"score":x[2]} for x in feedback]})
+        result.append({"id":row[1],"topic":row[2],"createdAt":row[3].isoformat(),"durationSeconds":row[4],"transcript":row[5],"summary":row[6],"turns":turns,"feedback":feedback_by_session.get(session_id, [])})
     return result
 
 
@@ -357,6 +381,25 @@ def review_cards(context=Depends(db_user)):
         WHERE ps.user_id=%s ORDER BY rc.created_at DESC""",(user_id,)).fetchall()
     keys=("id","sessionId","topic","title","prompt","answer","kind","reviewed")
     return [dict(zip(keys,(str(r[0]),r[1],r[2],r[3],r[4],r[5],r[6],r[7]))) for r in rows]
+
+
+class ReviewedCard(BaseModel):
+    session: str
+    kind: str
+    title: str
+
+
+@router.post("/review-cards/reviewed")
+def review_by_content(card: ReviewedCard, context=Depends(db_user)):
+    connection, user_id, _ = context
+    cursor = connection.execute("""UPDATE review_cards rc SET is_reviewed=true, reviewed_at=coalesce(reviewed_at,now())
+        FROM practice_sessions ps WHERE rc.session_id=ps.session_id AND ps.user_id=%s
+        AND ps.client_session_id=%s AND rc.kind=%s AND lower(trim(rc.title))=lower(trim(%s))""",
+        (user_id, card.session, card.kind, card.title))
+    if not cursor.rowcount:
+        raise HTTPException(status_code=404, detail="REVIEW_CARD_NOT_FOUND")
+    connection.commit()
+    return {"reviewed": True}
 
 
 @router.post("/review-cards/{review_card_id}/reviewed")
@@ -407,15 +450,17 @@ def mark_notification_read(notification_id: int, context=Depends(db_user)):
 @router.post("/sessions/{client_session_id}/recordings")
 async def save_recording(client_session_id: str, file: UploadFile, context=Depends(db_user)):
     connection,user_id,_=context
-    session=connection.execute("SELECT session_id FROM practice_sessions WHERE user_id=%s AND client_session_id=%s",(user_id,client_session_id)).fetchone()
+    session=connection.execute("SELECT session_id FROM practice_sessions WHERE user_id=%s AND client_session_id=%s FOR UPDATE",(user_id,client_session_id)).fetchone()
     if not session: raise HTTPException(status_code=404,detail="SESSION_NOT_FOUND")
     content=await file.read(15*1024*1024+1)
     if len(content)>15*1024*1024: raise HTTPException(status_code=413,detail="AUDIO_TOO_LARGE")
     if not (file.content_type or "").startswith("audio/"): raise HTTPException(status_code=415,detail="AUDIO_REQUIRED")
     root=Path(learning_settings.audio_storage_dir or Path(__file__).parent/"data"/"audio")
     root.mkdir(parents=True,exist_ok=True)
-    safe_name=f"{uuid.uuid4().hex}{Path(file.filename or 'audio').suffix[:10]}"
+    safe_name=f"{session[0]}-{hashlib.sha256(content).hexdigest()}{Path(file.filename or 'audio').suffix[:10]}"
     path=root/safe_name
+    if connection.execute("SELECT 1 FROM audio_recordings WHERE session_id=%s AND file_path=%s", (session[0], str(path))).fetchone():
+        return {"stored": True}
     path.write_bytes(content)
     duration=max(0,int((connection.execute("SELECT duration_seconds FROM practice_sessions WHERE session_id=%s",(session[0],)).fetchone() or [0])[0]))
     connection.execute("INSERT INTO audio_recordings(session_id,user_id,file_path,duration_seconds,created_at) VALUES (%s,%s,%s,%s,now())",(session[0],user_id,str(path),duration))
@@ -427,7 +472,7 @@ async def save_recording(client_session_id: str, file: UploadFile, context=Depen
 def save_pronunciation_feedback(client_session_id: str, payload: PronunciationResult, context=Depends(db_user)):
     connection,user_id,_=context
     row=connection.execute("""SELECT ar.recording_id FROM audio_recordings ar JOIN practice_sessions ps USING(session_id)
-        WHERE ps.user_id=%s AND ps.client_session_id=%s ORDER BY ar.created_at DESC LIMIT 1""",(user_id,client_session_id)).fetchone()
+        WHERE ps.user_id=%s AND ps.client_session_id=%s AND ar.message_id IS NULL ORDER BY ar.created_at DESC LIMIT 1""",(user_id,client_session_id)).fetchone()
     if not row: raise HTTPException(status_code=404,detail="RECORDING_NOT_FOUND")
     connection.execute("""INSERT INTO pronunciation_feedbacks(recording_id,pronunciation_score,fluency_score,accuracy_score,detailed_feedback)
         VALUES (%s,%s,%s,%s,%s) ON CONFLICT(recording_id) DO UPDATE SET

@@ -1,3 +1,4 @@
+import { PendingChangesNotice } from '../components/PendingChangesNotice';
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
@@ -6,7 +7,7 @@ import { MorphIcon } from 'morphicons/react-native';
 import { getAiSpeakingFeedback, type AiSpeakingFeedback } from '../services/ai-feedback';
 import { analyzeSpeakingAudio } from '../services/backend-ai';
 import { getPracticeSessions, updatePracticeSession } from '../services/practice-history';
-import { savePronunciationFeedback, uploadPracticeRecording } from '../services/learning-api';
+import { savePronunciationFeedback } from '../services/learning-api';
 import { PageFrame, pageStyles, palette } from '../components/PageFrame';
 
 function firstParam(value: string | string[] | undefined): string {
@@ -97,11 +98,8 @@ export default function FeedbackScreen() {
           setPronunciationError(audioError instanceof Error ? audioError.message : 'Chưa phân tích được bản thu âm.');
         }
       }
-      if (sessionId && audioUri) {
-        await uploadPracticeRecording(sessionId, audioUri).catch(() => undefined);
-        if (audioAnalysis) {
-          await savePronunciationFeedback(sessionId, audioAnalysis.feedback, audioAnalysis.score).catch(() => undefined);
-        }
+      if (sessionId && audioAnalysis) {
+        await savePronunciationFeedback(sessionId, audioAnalysis.feedback, audioAnalysis.score);
       }
       const feedbackTranscript = analyzedTranscript || audioAnalysis?.transcribed_text || '';
       if (!feedbackTranscript) throw new Error('Chưa có nội dung hội thoại để đánh giá ngữ pháp.');
@@ -136,6 +134,7 @@ export default function FeedbackScreen() {
 
   return (
     <PageFrame title="Phản hồi sau buổi học" subtitle={`Chủ đề: ${topic}`}>
+      <PendingChangesNotice />
       <Text style={pageStyles.heading}>{insufficientData ? 'Chưa đủ dữ liệu để phân tích' : 'Phân tích buổi luyện nói'}</Text>
       <Text style={pageStyles.paragraph}>
         {insufficientData

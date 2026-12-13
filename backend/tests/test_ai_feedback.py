@@ -1,7 +1,9 @@
 import json
 
+import httpx
 import pytest
 from fastapi import HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 
 import main
@@ -17,15 +19,19 @@ def valid_feedback() -> dict:
     }
 
 
+def envelope(text):
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+
 def test_parse_json_accepts_fenced_model_response():
-    parsed = main._parse_json('```json\n{"summary":"ok"}\n```')
+    parsed = main._model_object(envelope('```json\n{"summary":"ok"}\n```'))
 
     assert parsed == {"summary": "ok"}
 
 
 def test_parse_json_rejects_invalid_json():
     with pytest.raises(HTTPException) as error:
-        main._parse_json('{"feedback": }')
+        main._model_object(envelope('{"feedback": }'))
 
     assert error.value.status_code == 502
 
@@ -104,3 +110,34 @@ def test_audio_mime_detects_wav_from_file_signature():
 def test_request_models_reject_empty_extra_or_oversized_values(model, payload):
     with pytest.raises(ValidationError):
         model.model_validate(payload)
+
+
+@pytest.mark.parametrize("payload,status", [
+    (envelope(None), 502), (envelope("[]"), 502), ({"promptFeedback": {"blockReason": "OTHER"}}, 422),
+])
+def test_invalid_model_candidate(payload, status):
+    with pytest.raises(HTTPException) as error:
+        main._model_object(payload)
+    assert error.value.status_code == status
+
+
+def test_provider_logs_inherit_request_id():
+    context = main.request_log_id.set("test-request")
+    try:
+        record = main.logger.makeRecord("ai", 20, "", 0, "ai_provider_response", (), None)
+        assert json.loads(main.JsonLogFormatter().format(record))["request_id"] == "test-request"
+    finally:
+        main.request_log_id.reset(context)
+    assert "request_id" not in json.loads(main.JsonLogFormatter().format(record))
+
+def test_web_client_can_read_request_id():
+    middleware = next(item for item in main.app.user_middleware if item.cls is CORSMiddleware)
+    cors = middleware.cls(main.app, **middleware.kwargs)
+    assert "x-request-id" in cors.simple_headers["Access-Control-Expose-Headers"].lower()
+
+
+@pytest.mark.parametrize("content", [b"invalid JSON", b"[]"])
+def test_invalid_gemini_envelope_is_a_provider_error(content):
+    with pytest.raises(HTTPException) as error:
+        main._gemini_envelope(httpx.Response(200, content=content))
+    assert error.value.status_code == 502

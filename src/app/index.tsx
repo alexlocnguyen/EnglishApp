@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { HomeToday } from '../components/HomeToday';
 import ui from '../i18n/home.vi.json';
 import { palette } from '../components/PageFrame';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View, type PressableProps } from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type PressableProps } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BookOpen, Clock, Mic, RotateCcw, Settings, ShieldCheck } from 'lucide';
 import { MorphIcon } from 'morphicons/react-native';
@@ -31,6 +31,8 @@ function HomeButton({ style, ...props }: PressableProps) {
 }
 
 export default function HomeScreen() {
+  const { width, fontScale } = useWindowDimensions();
+  const compact = width < 600 || fontScale > 1.3;
   const [infoVisible, setInfoVisible] = useState(false);
   const [authFlowVisible, setAuthFlowVisible] = useState(false);
   const [profileView, setProfileView] = useState<'overview' | 'personal' | null>(null);
@@ -101,16 +103,18 @@ export default function HomeScreen() {
             )}
           </View>
 
-          <HomeToday key={signedInUser?.uid ?? 'guest'} owner={signedInUser?.uid ?? null} name={signedInUser?.displayName?.trim()} goal={parseInt(profileAnswers.dailyTime ?? '', 10) || 15} />
+          <HomeToday key={signedInUser?.uid ?? 'guest'} compact={compact} owner={signedInUser?.uid ?? null} name={signedInUser?.displayName?.trim()} goal={parseInt(profileAnswers.dailyTime ?? '', 10) || 15} />
           <HomeButton accessibilityLabel={ui.start} onPress={() => router.push('/TrangChonChuDe')} style={styles.cta}>
             <MorphIcon icon={Mic} size={22} color={palette.ink} strokeWidth={2} />
             <Text style={styles.ctaText}>{ui.start}</Text>
           </HomeButton>
           <Text accessibilityRole="header" style={styles.section}>{ui.explore}</Text>
-          <View style={styles.grid}>{ITEMS.filter(item => item.route !== '/TrangBaiHoc' || isAdmin).map(item => <HomeButton key={item.route} accessibilityLabel={item.title} accessibilityHint={item.description}
-            onPress={() => router.push(item.route)} style={[styles.tile, !isAdmin && item.route === '/TrangCaiDat' && styles.wideTile]}>
+          <View style={compact ? styles.list : styles.grid}>{ITEMS.filter(item => item.route !== '/TrangBaiHoc' || isAdmin).map(item => <HomeButton key={item.route} accessibilityLabel={item.title} accessibilityHint={item.description}
+            onPress={() => router.push(item.route)} style={[styles.tile, compact ? styles.listTile : isAdmin ? styles.halfTile : styles.columnTile]}>
             <MorphIcon icon={item.icon} size={22} color={palette.green} strokeWidth={2}/>
-            <Text style={styles.tileTitle}>{item.title}</Text><Text style={styles.tileCopy}>{item.description}</Text>
+            <View style={compact && styles.listText}>
+              <Text style={styles.tileTitle}>{item.title}</Text><Text style={styles.tileCopy}>{item.description}</Text>
+            </View>
           </HomeButton>)}</View>
           <View style={styles.links}>
             <HomeButton accessibilityLabel={ui.info} style={styles.link} onPress={() => setInfoVisible(true)}><Text style={styles.linkText}>{ui.about}</Text></HomeButton>
@@ -253,12 +257,16 @@ export default function HomeScreen() {
 }
 
 const styles = StyleSheet.create({
-  wideTile: { width: '100%' },
+  list: { gap: 10 },
+  listTile: { minHeight: 72, paddingVertical: 12, flexDirection: 'row', alignItems: 'center', gap: 14 },
+  listText: { flex: 1, minWidth: 0 },
+  halfTile: { width: '48.5%' },
+  columnTile: { flex: 1 },
   target:{minHeight:44,minWidth:44},hover:{outlineColor:'#6685A2',outlineWidth:1,outlineStyle:'solid'},focus:{outlineColor:'#659818',outlineWidth:3,outlineStyle:'solid',outlineOffset:-3},
   cta:{minHeight:58,backgroundColor:palette.green,borderRadius:18,flexDirection:'row',gap:12,alignItems:'center',justifyContent:'center',marginTop:16},
   ctaText:{color:palette.ink,fontWeight:'800',fontSize:18},section:{fontSize:21,fontWeight:'700',color:palette.white,marginTop:24,marginBottom:12},
-  grid:{flexDirection:'row',flexWrap:'wrap',justifyContent:'space-between',rowGap:12},tile:{width:'48.5%',padding:16,minHeight:122,backgroundColor:palette.surface,borderRadius:18,borderWidth:1,borderColor:palette.border},
-  tileTitle:{color:palette.white,fontSize:17,fontWeight:'700',marginTop:10},tileCopy:{fontSize:13,lineHeight:19,color:palette.muted,marginTop:3},
+  grid:{flexDirection:'row',flexWrap:'wrap',justifyContent:'space-between',gap:12},tile:{padding:16,minHeight:122,gap:10,backgroundColor:palette.surface,borderRadius:18,borderWidth:1,borderColor:palette.border},
+  tileTitle:{color:palette.white,fontSize:17,fontWeight:'700'},tileCopy:{fontSize:13,lineHeight:19,color:palette.muted,marginTop:3},
   links:{marginTop:12,flexDirection:'row',justifyContent:'space-between'},link:{flexDirection:'row',alignItems:'center',gap:8},linkText:{fontSize:13,color:palette.muted},
   safeArea: {
     flex: 1,

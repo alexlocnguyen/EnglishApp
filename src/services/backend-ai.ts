@@ -1,7 +1,6 @@
-import Constants from 'expo-constants';
-import { Platform } from 'react-native';
-import { ApiServiceError } from './api-errors';
-import { requestApi } from './bff-auth';
+import { apiPath, apiUrl } from './api-config';
+import { ApiServiceError, isRecord } from './api-errors';
+import { getSessionCacheScope, requestApi } from './bff-auth';
 
 export type BackendAnalyzeResult = {
   filename: string;
@@ -28,58 +27,22 @@ export type TopicVocabulary = {
   phrase: { phrase: string; definition: string; example: string; sourceUrl?: string };
 };
 
-const configuredApiBaseUrl = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/$/, '');
-
-function getConfiguredApiHost(): string {
-  if (!configuredApiBaseUrl) return '';
-  try {
-    return new URL(configuredApiBaseUrl).hostname;
-  } catch {
-    return '';
-  }
-}
-
-function getExpoLanApiBaseUrl(): string | null {
-  if (Platform.OS === 'web' || !__DEV__) return null;
-
-  const configuredHost = getConfiguredApiHost();
-  const isLoopback = !configuredHost || configuredHost === 'localhost' || configuredHost === '127.0.0.1' || configuredHost === '[::1]';
-  if (!isLoopback) return null;
-
-  const hostUri = Constants.expoConfig?.hostUri;
-  if (!hostUri) return null;
-
-  try {
-    const host = new URL(`http://${hostUri}`).hostname;
-    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('127.')) return null;
-    return `http://${host}:8000`;
-  } catch {
-    return null;
-  }
-}
-
-const API_BASE_URL = getExpoLanApiBaseUrl() ?? configuredApiBaseUrl;
 const ANALYZE_PATH = process.env.EXPO_PUBLIC_AI_ANALYZE_PATH?.trim() || '/api/analyze';
 const SPEECH_PATH = process.env.EXPO_PUBLIC_AI_SPEECH_PATH?.trim() || '/api/speech';
 const TRANSLATE_PATH = process.env.EXPO_PUBLIC_AI_TRANSLATE_PATH?.trim() || '/api/translate';
 const VOICE_TURN_PATH = process.env.EXPO_PUBLIC_AI_VOICE_TURN_PATH?.trim() || '/api/voice-turn';
 const CHAT_TURN_PATH = process.env.EXPO_PUBLIC_AI_CHAT_TURN_PATH?.trim() || '/api/chat-turn';
 
-function apiUrl(path: string): string {
-  if (Platform.OS !== 'web' && configuredApiBaseUrl) {
-    const host = getConfiguredApiHost();
-    if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]') {
-      if (!getExpoLanApiBaseUrl()) {
-        throw new ApiServiceError('Điện thoại không thể kết nối backend qua localhost. Hãy mở Expo trên mạng Wi-Fi và chạy backend trên máy tính với host 0.0.0.0.', 'configuration');
-      }
-    }
-  }
-  if (!API_BASE_URL) throw new ApiServiceError('Chưa cấu hình EXPO_PUBLIC_API_URL để kết nối backend AI.', 'configuration');
-  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+function isWordAnalysis(value: unknown): value is BackendAnalyzeResult['words_analysis'][number] {
+  return isRecord(value) && typeof value.word === 'string' && typeof value.status === 'string'
+    && (value.suggestion === undefined || typeof value.suggestion === 'string');
 }
 
-function apiPath(path: string): string {
-  return path.startsWith('/') ? path : `/${path}`;
+function isAnalyzeResult(value: unknown): value is BackendAnalyzeResult {
+  return isRecord(value) && typeof value.transcribed_text === 'string' && typeof value.filename === 'string'
+    && typeof value.target_sentence === 'string' && typeof value.feedback === 'string'
+    && typeof value.score === 'number' && Number.isFinite(value.score) && value.score >= 0 && value.score <= 100
+    && Array.isArray(value.words_analysis) && value.words_analysis.every(isWordAnalysis);
 }
 
 export async function analyzeSpeakingAudio(uri: string, targetSentence: string): Promise<BackendAnalyzeResult> {
@@ -101,24 +64,23 @@ export async function analyzeSpeakingAudio(uri: string, targetSentence: string):
     httpErrorMessage: 'Backend phân tích audio bị lỗi',
     invalidResponseMessage: 'Backend trả về kết quả phân tích không đúng định dạng.',
   });
-  if (typeof payload !== 'object' || payload === null || !('transcribed_text' in payload)) {
+  if (!isAnalyzeResult(payload)) {
     throw new ApiServiceError('Backend trả về kết quả phân tích không đúng định dạng.', 'invalid-response');
   }
-  return payload as BackendAnalyzeResult;
+  return payload;
 }
 
 function parseVoiceTurn(payload: unknown): LiveVoiceTurn {
-  if (typeof payload !== 'object' || payload === null || !('transcript' in payload)) {
+  if (!isRecord(payload) || typeof payload.transcript !== 'string' || typeof payload.translation !== 'string'
+      || typeof payload.reply !== 'string' || typeof payload.feedback !== 'string' || !Array.isArray(payload.suggestions)
+      || !payload.suggestions.every((item): item is string => typeof item === 'string')
+      || (payload.pronunciation_feedback !== undefined && typeof payload.pronunciation_feedback !== 'string')) {
     throw new ApiServiceError('Backend trả về lượt nói không đúng định dạng.', 'invalid-response');
   }
-  const data = payload as Record<string, unknown>;
   return {
-    transcript: typeof data.transcript === 'string' ? data.transcript : '',
-    translation: typeof data.translation === 'string' ? data.translation : '',
-    reply: typeof data.reply === 'string' ? data.reply : '',
-    suggestions: Array.isArray(data.suggestions) ? data.suggestions.filter((item): item is string => typeof item === 'string') : [],
-    feedback: typeof data.feedback === 'string' ? data.feedback : '',
-    pronunciationFeedback: typeof data.pronunciation_feedback === 'string' ? data.pronunciation_feedback : '',
+    transcript: payload.transcript, translation: payload.translation, reply: payload.reply,
+    suggestions: payload.suggestions, feedback: payload.feedback,
+    pronunciationFeedback: payload.pronunciation_feedback ?? '',
   };
 }
 
@@ -165,7 +127,7 @@ export function getAiSpeechPath(text: string): string {
 }
 
 export function getAiSpeechUrl(text: string): string {
-  return `${apiUrl(SPEECH_PATH)}?text=${encodeURIComponent(text.slice(0, 200))}`;
+  return apiUrl(getAiSpeechPath(text));
 }
 
 export async function translateAiSpeech(text: string, signal?: AbortSignal): Promise<string> {
@@ -185,7 +147,20 @@ export async function translateAiSpeech(text: string, signal?: AbortSignal): Pro
   return payload.translation;
 }
 
-export async function getTopicVocabulary(topic: string, transcript: string): Promise<TopicVocabulary> {
+type Definition = { definition: string; example: string; sourceUrl?: string };
+
+function isDefinition(value: unknown): value is Definition & Record<string, unknown> {
+  return isRecord(value) && typeof value.definition === 'string' && typeof value.example === 'string'
+    && (value.sourceUrl === undefined || (typeof value.sourceUrl === 'string' && /^https?:\/\//i.test(value.sourceUrl)));
+}
+
+function isTopicVocabulary(value: unknown): value is TopicVocabulary {
+  return isRecord(value) && typeof value.level === 'string' && Array.isArray(value.verbs)
+    && value.verbs.every(verb => isDefinition(verb) && typeof verb.word === 'string')
+    && isDefinition(value.phrase) && typeof value.phrase.phrase === 'string';
+}
+
+async function fetchTopicVocabulary(topic: string, transcript: string): Promise<TopicVocabulary> {
   const payload = await requestApi<unknown>('/api/ai/topic-vocabulary', {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
@@ -195,8 +170,47 @@ export async function getTopicVocabulary(topic: string, transcript: string): Pro
       httpErrorMessage: 'Backend lấy từ vựng bị lỗi',
       invalidResponseMessage: 'Backend trả về từ vựng không đúng định dạng.',
     });
-  if (typeof payload !== 'object' || payload === null || !('verbs' in payload) || !('phrase' in payload)) {
+  if (!isTopicVocabulary(payload)) {
     throw new ApiServiceError('Backend trả về từ vựng không đúng định dạng.', 'invalid-response');
   }
-  return payload as TopicVocabulary;
+  return payload;
+}
+
+const vocabularyTtlMs = 5 * 60 * 1000;
+const maxVocabularyEntries = 32;
+let cacheScope: number | null = null;
+const vocabularyCache = new Map<string, { value: TopicVocabulary; expires: number }>();
+const pendingVocabulary = new Map<string, Promise<TopicVocabulary>>();
+
+export async function getTopicVocabulary(topic: string, transcript: string): Promise<TopicVocabulary> {
+  const scope = await getSessionCacheScope();
+  if (scope !== cacheScope) {
+    cacheScope = scope;
+    vocabularyCache.clear();
+    pendingVocabulary.clear();
+  }
+  if (scope === null) return fetchTopicVocabulary(topic, transcript);
+
+  const key = JSON.stringify([topic, transcript]);
+  const cached = vocabularyCache.get(key);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  const pending = pendingVocabulary.get(key);
+  if (pending) return pending;
+
+  const request = fetchTopicVocabulary(topic, transcript);
+  pendingVocabulary.set(key, request);
+  try {
+    const value = await request;
+    if (pendingVocabulary.get(key) === request) {
+      vocabularyCache.delete(key);
+      if (vocabularyCache.size >= maxVocabularyEntries) {
+        const oldest = vocabularyCache.keys().next().value;
+        if (oldest !== undefined) vocabularyCache.delete(oldest);
+      }
+      vocabularyCache.set(key, { value, expires: Date.now() + vocabularyTtlMs });
+    }
+    return value;
+  } finally {
+    if (pendingVocabulary.get(key) === request) pendingVocabulary.delete(key);
+  }
 }

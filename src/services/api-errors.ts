@@ -11,6 +11,7 @@ export class ApiServiceError extends Error {
     message: string,
     readonly kind: ApiErrorKind,
     readonly status?: number,
+    readonly requestId?: string,
   ) {
     super(message);
     this.name = 'ApiServiceError';
@@ -23,7 +24,7 @@ export function isAbortError(error: unknown): boolean {
     || isRecord(error) && error.name === 'AbortError';
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -45,6 +46,28 @@ export async function requestResponse(
   init: RequestInit = {},
   options: ApiRequestOptions = {},
 ): Promise<Response> {
+  return withDeadline(init, timed => fetchResponse(url, timed, options));
+}
+
+async function withDeadline<T>(init: RequestInit, run: (timed: RequestInit) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (init.signal?.aborted) cancel();
+  else init.signal?.addEventListener('abort', cancel);
+  let expired = false;
+  const timer = setTimeout(() => { expired = true; cancel(); }, 45_000);
+  try {
+    return await run({ ...init, signal: controller.signal });
+  } catch (error) {
+    if (expired) throw new ApiServiceError('Máy chủ phản hồi quá lâu. Hãy thử lại.', 'network');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    init.signal?.removeEventListener('abort', cancel);
+  }
+}
+
+async function fetchResponse(url: string, init: RequestInit, options: ApiRequestOptions) {
   let response: Response;
   try {
     response = await fetch(url, init);
@@ -60,6 +83,7 @@ export async function requestResponse(
       errorMessage(payload) ?? `${options.httpErrorMessage ?? 'Máy chủ không thể xử lý yêu cầu.'} (${response.status}).`,
       'http',
       response.status,
+      response.headers.get('X-Request-ID') ?? undefined,
     );
   }
   return response;
@@ -71,15 +95,21 @@ export async function requestJson<T>(
   init: RequestInit = {},
   options: ApiRequestOptions = {},
 ): Promise<T> {
-  const response = await requestResponse(url, init, options);
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
-  }
-  if (payload === null) {
-    throw new ApiServiceError(options.invalidResponseMessage ?? 'Máy chủ trả về dữ liệu không đúng định dạng.', 'invalid-response', response.status);
-  }
-  return payload as T;
+  return withDeadline(init, async timed => {
+    const response = await fetchResponse(url, timed, options);
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (timed.signal?.aborted) throw error;
+      payload = null;
+    }
+    if (payload === null) {
+      throw new ApiServiceError(
+        options.invalidResponseMessage ?? 'Máy chủ trả về dữ liệu không đúng định dạng.',
+        'invalid-response', response.status, response.headers.get('X-Request-ID') ?? undefined,
+      );
+    }
+    return payload as T;
+  });
 }
